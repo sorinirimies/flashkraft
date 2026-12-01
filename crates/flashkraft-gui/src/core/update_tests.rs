@@ -736,8 +736,8 @@ fn a_packed_image_is_refused_and_the_previous_one_kept() {
     let dir = tempfile::tempdir().unwrap();
     let good = dir.path().join("good.img");
     std::fs::write(&good, [0u8; 2048]).unwrap();
-    let packed = dir.path().join("os.img.xz");
-    std::fs::write(&packed, [0xfd, b'7', b'z', b'X', b'Z', 0x00, 1, 2]).unwrap();
+    let packed = dir.path().join("vm.qcow2");
+    std::fs::write(&packed, b"QFI\xfb\0\0\0\x03").unwrap();
 
     let mut state = isolated_state();
     let _ = update(&mut state, Message::ImageSelected(Some(good.clone())));
@@ -746,7 +746,7 @@ fn a_packed_image_is_refused_and_the_previous_one_kept() {
 
     let _ = update(&mut state, Message::ImageSelected(Some(packed)));
     assert_eq!(state.selected_image.as_ref().unwrap().path, good, "kept");
-    assert!(state.error_message.as_ref().unwrap().contains("xz"));
+    assert!(state.error_message.as_ref().unwrap().contains("qcow2"));
 }
 
 #[test]

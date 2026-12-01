@@ -27,10 +27,12 @@
 //!
 //! ## Pipeline stages
 //!
-//! 1. Validate inputs: image exists, is not empty and is not a compressed
-//!    file or virtual-disk container; target exists and is not a partition
+//! 1. Validate inputs: image exists, is not empty and is not a container
+//!    that cannot be unpacked; target exists and is not a partition. If a
+//!    checksum file lies next to the image, the image must match it
 //! 2. Unmount every mounted partition of the target
-//! 3. Write the image in 4 MiB blocks, hashing it (SHA-256) on the way and
+//! 3. Write the image in 4 MiB blocks — unpacking it on the fly when it is
+//!    compressed ([`crate::image_source`]) — hashing it (SHA-256) on the way and
 //!    forcing the data to the device every 32 MiB so progress is real
 //! 4. `fsync` the device (hard error on failure)
 //! 5. Ask the kernel to re-read the partition table
@@ -48,6 +50,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::domain::ImageFormat;
+use crate::image_source::ImageSource;
 
 mod privilege;
 #[cfg(target_os = "linux")]
@@ -132,6 +135,8 @@ fn should_report_progress(
 pub enum FlashStage {
     /// Initial state before the pipeline starts.
     Starting,
+    /// The image file is compared with its published checksum.
+    Checking,
     /// All partitions of the target device are being lazily unmounted.
     Unmounting,
     /// The image is being written to the block device in 4 MiB chunks.
@@ -152,6 +157,7 @@ impl std::fmt::Display for FlashStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FlashStage::Starting => write!(f, "Starting…"),
+            FlashStage::Checking => write!(f, "Checking the image's checksum…"),
             FlashStage::Unmounting => write!(f, "Unmounting partitions…"),
             FlashStage::Writing => write!(f, "Writing image to device…"),
             FlashStage::Syncing => write!(f, "Flushing write buffers…"),
@@ -336,24 +342,44 @@ fn flash_pipeline(
     #[cfg(target_os = "linux")]
     reject_partition_node(device_path)?;
 
-    let mut image_file =
-        std::fs::File::open(image_path).map_err(|e| format!("Cannot open image: {e}"))?;
-    let image_size = image_file
-        .metadata()
-        .map_err(|e| format!("Cannot stat image: {e}"))?
-        .len();
-
-    if image_size == 0 {
-        return Err("Image file is empty".to_string());
-    }
-
-    // A compressed image written byte for byte "verifies" and never boots.
+    // What kind of file is it? Compressed images are unpacked while they
+    // are written; containers we cannot unpack are refused (written byte for
+    // byte they "verify" and never boot).
     let format = ImageFormat::of_file(Path::new(image_path));
     if let Some(error) = format.error() {
         return Err(error);
     }
     if let Some(warning) = format.warning() {
         log(tx, format!("Warning — {warning}"));
+    }
+
+    let mut source = ImageSource::open(Path::new(image_path))?;
+    if source.probe().file_len == 0 || source.is_empty() {
+        return Err("Image file is empty".to_string());
+    }
+    if let Some(kind) = source.probe().compression {
+        log(
+            tx,
+            format!(
+                "The image is {} compressed; unpacking while writing",
+                kind.name()
+            ),
+        );
+    }
+
+    // ── Published checksum, if there is one next to the image ───────────────
+    // Before the drive is touched: a damaged download must not cost a drive.
+    if crate::checksum::find_sidecar(Path::new(image_path)).is_some() {
+        send(tx, FlashEvent::Stage(FlashStage::Checking));
+        match crate::checksum::verify_image(Path::new(image_path), None, &cancel, |_, _| {})? {
+            crate::checksum::Verdict::Matches(origin) => {
+                log(
+                    tx,
+                    format!("The image matches its published checksum ({origin})"),
+                );
+            }
+            crate::checksum::Verdict::NoChecksum => {}
+        }
     }
 
     // ── Step 1: Unmount ──────────────────────────────────────────────────────
@@ -364,22 +390,20 @@ fn flash_pipeline(
     // Open the target exactly once after unmounting. The retained handle is
     // capacity-checked and used through write, sync, partition refresh, and
     // verification so a reused path can never redirect later stages.
-    let mut target = prepare_target(device_path, image_size)?;
+    let mut target = prepare_target(device_path, source.len())?;
 
     // ── Step 2: Write (hashing the image as it is read) ──────────────────────
     send(tx, FlashEvent::Stage(FlashStage::Writing));
     log(
         tx,
-        format!("Writing {image_size} bytes from {image_path} → {device_path}"),
+        match source.len() {
+            Some(len) => format!("Writing {len} bytes from {image_path} → {device_path}"),
+            None => format!("Writing {image_path} → {device_path}"),
+        },
     );
-    let image_hash = write_image_files(
-        &mut image_file,
-        &mut target,
-        device_path,
-        image_size,
-        tx,
-        &cancel,
-    )?;
+    let (image_hash, image_size) =
+        write_image_files(&mut source, &mut target, device_path, tx, &cancel)?;
+    drop(source);
 
     ensure_not_cancelled(&cancel)?;
 
@@ -613,7 +637,10 @@ fn open_target_once(device_path: &str) -> Result<std::fs::File, String> {
     result.map_err(|error| describe_open_error(device_path, &error))
 }
 
-fn prepare_target(device_path: &str, image_size: u64) -> Result<Target, String> {
+/// Open the target. `image_size` is the number of bytes that will be
+/// written when it is known up front; the capacity is checked against it
+/// here, and otherwise while writing.
+fn prepare_target(device_path: &str, image_size: Option<u64>) -> Result<Target, String> {
     let file = open_target_once(device_path)?;
     let metadata = file
         .metadata()
@@ -659,7 +686,7 @@ fn prepare_target(device_path: &str, image_size: u64) -> Result<Target, String> 
     }
 
     if let Some(capacity) = target.capacity {
-        validate_target_capacity(image_size, capacity)?;
+        validate_target_capacity(image_size.unwrap_or(0), capacity)?;
     }
     Ok(target)
 }
@@ -905,26 +932,22 @@ fn sync_unsupported(error: &io::Error) -> bool {
     }
 }
 
-/// Copy `image_size` bytes of the image to the target and return the
-/// SHA-256 of what was read (lower-case hex).
+/// Copy the image to the target; returns the SHA-256 of what was written
+/// (lower-case hex) and its length.
 ///
 /// Every [`SYNC_INTERVAL`] the written data is forced to the device. Without
 /// that the kernel accepts the whole image into its page cache in seconds,
 /// the bar jumps to 100 % and the real write then happens during an
 /// unreportable, uncancellable `fsync` that can last minutes.
 fn write_image_files(
-    image_file: &mut std::fs::File,
+    source: &mut ImageSource,
     target: &mut Target,
     device_path: &str,
-    image_size: u64,
     tx: &mpsc::Sender<FlashEvent>,
     cancel: &AtomicBool,
-) -> Result<String, String> {
+) -> Result<(String, u64), String> {
     use sha2::{Digest, Sha256};
 
-    image_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| format!("Cannot seek source image: {e}"))?;
     target
         .file
         .seek(SeekFrom::Start(0))
@@ -939,19 +962,22 @@ fn write_image_files(
     let start = Instant::now();
     let mut last_report = Instant::now();
 
-    while bytes_written < image_size {
+    loop {
         // Honour cancellation requests between blocks.
         ensure_not_cancelled(cancel)?;
 
-        let remaining = image_size - bytes_written;
-        let wanted = remaining.min(buf.len() as u64) as usize;
-        let n = read_full(image_file, &mut buf[..wanted])
-            .map_err(|e| format!("Read error on image: {e}"))?;
-
-        if n < wanted {
+        // A full block, or less at the end of the image.
+        let n = read_full(source, &mut buf).map_err(|e| format!("Read error on image: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        // For an image whose length was not known up front, this is where
+        // a drive that is too small is found out.
+        if let Some(capacity) = target.capacity
+            && bytes_written + n as u64 > capacity
+        {
             return Err(format!(
-                "Image ended early: expected {image_size} bytes, read {}",
-                bytes_written + n as u64
+                "Image is too large for target: it unpacks to more than the drive's {capacity} bytes"
             ));
         }
         hasher.update(&buf[..n]);
@@ -985,25 +1011,46 @@ fn write_image_files(
             }
         }
 
-        if let Some(speed_mb_s) = should_report_progress(
-            bytes_written,
-            start,
-            &mut last_report,
-            bytes_written >= image_size,
-        ) {
+        if let Some(speed_mb_s) =
+            should_report_progress(bytes_written, start, &mut last_report, false)
+        {
             send(
                 tx,
                 FlashEvent::Progress {
                     bytes_written,
-                    total_bytes: image_size,
+                    // An estimate while the unpacked length is unknown.
+                    total_bytes: source.estimated_total(bytes_written).max(bytes_written + 1),
                     speed_mb_s,
                 },
             );
         }
     }
 
-    log(tx, "Image write complete");
-    Ok(hex(&hasher.finalize()))
+    if let Some(expected) = source.len()
+        && expected != bytes_written
+    {
+        return Err(format!(
+            "Image ended early: expected {expected} bytes, read {bytes_written}"
+        ));
+    }
+    if bytes_written == 0 {
+        return Err("Image file is empty".to_string());
+    }
+
+    // The last word on progress is always "all of it".
+    let speed_mb_s =
+        should_report_progress(bytes_written, start, &mut last_report, true).unwrap_or(0.0);
+    send(
+        tx,
+        FlashEvent::Progress {
+            bytes_written,
+            total_bytes: bytes_written,
+            speed_mb_s,
+        },
+    );
+
+    log(tx, format!("Image write complete ({bytes_written} bytes)"));
+    Ok((hex(&hasher.finalize()), bytes_written))
 }
 
 fn hex(bytes: &[u8]) -> String {

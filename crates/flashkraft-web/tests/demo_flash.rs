@@ -227,11 +227,7 @@ fn requests_that_must_not_start_a_flash() {
     let token = server.token();
     let dir = tempfile::tempdir().unwrap();
     let img = image(dir.path(), "os.img", &[7u8; 4096]);
-    let packed = image(
-        dir.path(),
-        "os.img.xz",
-        &[0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2],
-    );
+    let packed = image(dir.path(), "vm.qcow2", b"QFI\xfb\0\0\0\x03");
 
     let refused = |body: String| {
         let (status, text) = server.post("/api/flash", &token, &body);
@@ -242,8 +238,8 @@ fn requests_that_must_not_start_a_flash() {
     assert!(refused(start_request(&img, &["/dev/nvme0n1"], 1)).contains("/dev/nvme0n1"));
     // a path that is no drive at all
     assert!(refused(start_request(&img, &["/etc/passwd"], 1)).contains("not a detected drive"));
-    // a compressed image
-    assert!(refused(start_request(&packed, &["/dev/sdb"], 1)).contains("xz"));
+    // a virtual disk
+    assert!(refused(start_request(&packed, &["/dev/sdb"], 1)).contains("qcow2"));
     // the count the user confirmed is not the count selected
     assert!(refused(start_request(&img, &["/dev/sdb", "/dev/sdc"], 1)).contains("confirm"));
     // a missing image

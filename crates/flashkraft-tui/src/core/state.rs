@@ -666,7 +666,7 @@ impl App {
             return Err("Image file appears to be empty.".to_string());
         }
 
-        // A compressed file or virtual disk written as it is never boots.
+        // A container that cannot be unpacked would never boot.
         let format = info.format();
         if let Some(error) = format.error() {
             return Err(error);

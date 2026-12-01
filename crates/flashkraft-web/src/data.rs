@@ -118,7 +118,8 @@ pub fn pct(part: u64, whole: u64) -> u8 {
 
 /// Resolve a user-typed image path: `~/` is expanded, only a non-empty regular
 /// file that can be written as it is counts. Besides the metadata only the
-/// file's first 32 KiB are read, to recognise compressed files.
+/// file's first 32 KiB (and, for zip and xz, its index) are read, to see what
+/// kind of image it is and how large it unpacks.
 pub fn inspect_image(raw: &str) -> Result<ImageInfo, String> {
     let raw = raw.trim();
     let path = match raw.strip_prefix("~/") {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::image_source::ImageSource;
 use std::io::Write;
 use std::sync::mpsc;
 
@@ -52,10 +53,9 @@ fn write_image(
     tx: &mpsc::Sender<FlashEvent>,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    let mut image =
-        std::fs::File::open(image_path).map_err(|e| format!("Cannot open image: {e}"))?;
-    let mut target = prepare_target(device_path, image_size)?;
-    write_image_files(&mut image, &mut target, device_path, image_size, tx, cancel)
+    let mut source = ImageSource::open(Path::new(image_path))?;
+    let mut target = prepare_target(device_path, Some(image_size))?;
+    write_image_files(&mut source, &mut target, device_path, tx, cancel).map(|(hash, _)| hash)
 }
 
 /// Hash the image, then verify the target against it as the pipeline does.
@@ -67,7 +67,7 @@ fn verify(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let hash = sha256_first_n_bytes(image_path, image_size)?;
-    let mut target = prepare_target(device_path, image_size)?;
+    let mut target = prepare_target(device_path, Some(image_size))?;
     verify_target(&mut target, &hash, device_path, image_size, tx, cancel)
 }
 
@@ -301,54 +301,43 @@ fn test_write_image_to_temp_file() {
     let _ = std::fs::remove_file(dev_path);
 }
 
+/// Write through a source that was opened before `change` touched the file.
+fn write_after(change: impl FnOnce(&std::path::Path)) -> (Result<(String, u64), String>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (img, dev) = (dir.path().join("img.bin"), dir.path().join("dev.bin"));
+    std::fs::write(&img, b"expected").unwrap();
+    std::fs::File::create(&dev).unwrap();
+    let mut source = ImageSource::open(&img).unwrap();
+    change(&img);
+    let mut target = prepare_target(dev.to_str().unwrap(), source.len()).unwrap();
+    let (tx, _rx) = make_channel();
+    let result = write_image_files(
+        &mut source,
+        &mut target,
+        "dev",
+        &tx,
+        &AtomicBool::new(false),
+    );
+    (result, std::fs::read(&dev).unwrap())
+}
+
+/// An image that grows while it is flashed is written as it was when the
+/// flash started.
 #[test]
 fn test_write_image_stops_at_snapshotted_size() {
-    let dir = std::env::temp_dir();
-    let img_path = dir.join("fk_write_growing_img.bin");
-    let dev_path = dir.join("fk_write_growing_dev.bin");
-    std::fs::write(&img_path, b"expected-extra-data").unwrap();
-    std::fs::File::create(&dev_path).unwrap();
-
-    let (tx, _rx) = make_channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let result = write_image(
-        img_path.to_str().unwrap(),
-        dev_path.to_str().unwrap(),
-        8,
-        &tx,
-        &cancel,
-    );
-
-    assert!(result.is_ok(), "write_image failed: {result:?}");
-    assert_eq!(std::fs::read(&dev_path).unwrap(), b"expected");
-
-    let _ = std::fs::remove_file(img_path);
-    let _ = std::fs::remove_file(dev_path);
+    let (result, written) = write_after(|img| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(img).unwrap();
+        f.write_all(b"-extra-data").unwrap();
+    });
+    assert_eq!(result.map(|(_, len)| len), Ok(8));
+    assert_eq!(written, b"expected");
 }
 
 #[test]
 fn test_write_image_rejects_premature_eof() {
-    let dir = std::env::temp_dir();
-    let img_path = dir.join("fk_write_short_img.bin");
-    let dev_path = dir.join("fk_write_short_dev.bin");
-    std::fs::write(&img_path, b"short").unwrap();
-    std::fs::File::create(&dev_path).unwrap();
-
-    let (tx, _rx) = make_channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let result = write_image(
-        img_path.to_str().unwrap(),
-        dev_path.to_str().unwrap(),
-        6,
-        &tx,
-        &cancel,
-    );
-
-    assert!(result.is_err());
+    let (result, _) = write_after(|img| std::fs::write(img, b"short").unwrap());
     assert!(result.unwrap_err().contains("ended early"));
-
-    let _ = std::fs::remove_file(img_path);
-    let _ = std::fs::remove_file(dev_path);
 }
 
 #[test]
@@ -1296,7 +1285,7 @@ fn regular_files_are_never_padded() {
     let dir = tempfile::tempdir().unwrap();
     let dev = dir.path().join("dev.bin");
     std::fs::File::create(&dev).unwrap();
-    let target = prepare_target(dev.to_str().unwrap(), 10).unwrap();
+    let target = prepare_target(dev.to_str().unwrap(), Some(10)).unwrap();
     assert!(!target.is_device);
     assert_eq!(target.capacity, None);
     assert!(!needs_sector_alignment(&target));
@@ -1371,7 +1360,7 @@ fn verify_uses_the_retained_handle_after_the_path_is_replaced() {
     std::fs::write(&target_path, &data).unwrap();
 
     let path = target_path.to_str().unwrap();
-    let mut target = prepare_target(path, data.len() as u64).unwrap();
+    let mut target = prepare_target(path, Some(data.len() as u64)).unwrap();
     std::fs::rename(&target_path, dir.path().join("moved.bin")).unwrap();
     std::fs::write(&target_path, vec![0xFFu8; data.len()]).unwrap();
 
@@ -1393,7 +1382,7 @@ fn verify_can_be_cancelled() {
     let dir = tempfile::tempdir().unwrap();
     let dev = dir.path().join("dev.bin");
     std::fs::write(&dev, vec![1u8; 4096]).unwrap();
-    let mut target = prepare_target(dev.to_str().unwrap(), 4096).unwrap();
+    let mut target = prepare_target(dev.to_str().unwrap(), Some(4096)).unwrap();
     let (tx, _rx) = make_channel();
     let err = verify_target(&mut target, "00", "dev", 4096, &tx, &AtomicBool::new(true));
     assert!(err.unwrap_err().contains("cancelled"));
@@ -1401,15 +1390,19 @@ fn verify_can_be_cancelled() {
 
 // ── packed images are refused ────────────────────────────────────────────
 
-#[test]
-fn pipeline_refuses_a_compressed_image_and_leaves_the_target_alone() {
+/// Run the pipeline on plain files; returns its events and the target.
+fn flash_files(
+    image_name: &str,
+    image: &[u8],
+    sidecar: Option<(&str, &str)>,
+) -> (Vec<FlashEvent>, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
-    let (img, dev) = (dir.path().join("os.img.xz"), dir.path().join("dev.bin"));
-    let mut data = vec![0xfd, b'7', b'z', b'X', b'Z', 0x00];
-    data.extend_from_slice(&[9u8; 4096]);
-    std::fs::write(&img, &data).unwrap();
+    let (img, dev) = (dir.path().join(image_name), dir.path().join("dev.bin"));
+    std::fs::write(&img, image).unwrap();
     std::fs::write(&dev, b"untouched").unwrap();
-
+    if let Some((name, text)) = sidecar {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
     let (tx, rx) = make_channel();
     run_pipeline(
         img.to_str().unwrap(),
@@ -1417,14 +1410,139 @@ fn pipeline_refuses_a_compressed_image_and_leaves_the_target_alone() {
         tx,
         Arc::new(AtomicBool::new(false)),
     );
-    let events = drain(&rx);
+    (drain(&rx), std::fs::read(&dev).unwrap())
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i / 7) % 251) as u8 ^ (i % 13) as u8)
+        .collect()
+}
+
+#[test]
+fn pipeline_refuses_a_container_it_cannot_unpack_and_leaves_the_target_alone() {
+    let mut data = b"QFI\xfb".to_vec();
+    data.extend_from_slice(&[9u8; 4096]);
+    let (events, target) = flash_files("vm.qcow2", &data, None);
     let error = find_error(&events).expect("must fail");
-    assert!(error.contains("xz"), "{error}");
+    assert!(error.contains("qcow2"), "{error}");
     assert!(
         !has_stage(&events, &FlashStage::Unmounting),
         "nothing started"
     );
-    assert_eq!(std::fs::read(&dev).unwrap(), b"untouched");
+    assert_eq!(target, b"untouched");
+}
+
+/// The point of unpacking: the drive holds the image, not the archive.
+#[test]
+fn pipeline_unpacks_compressed_images_while_writing() {
+    use std::io::Write;
+    let data = pattern(6 * 1024 * 1024 + 777); // more than one block
+    let gz = {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(&data).unwrap();
+        e.finish().unwrap()
+    };
+    let xz = {
+        let mut e =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+        e.write_all(&data).unwrap();
+        e.finish().unwrap()
+    };
+    let zst = ruzstd::encoding::compress_to_vec(
+        data.as_slice(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    for (name, packed) in [("os.img.gz", gz), ("os.img.xz", xz), ("os.img.zst", zst)] {
+        let (events, target) = flash_files(name, &packed, None);
+        assert_eq!(find_error(&events), None, "{name}");
+        assert!(matches!(events.last(), Some(FlashEvent::Done)), "{name}");
+        assert!(
+            target == data,
+            "{name}: the drive must hold the unpacked image"
+        );
+        // Progress never overshoots and ends at exactly the written length.
+        let progress: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                FlashEvent::Progress {
+                    bytes_written,
+                    total_bytes,
+                    ..
+                } => Some((*bytes_written, *total_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert!(progress.iter().all(|(done, total)| done <= total), "{name}");
+        let len = data.len() as u64;
+        assert_eq!(progress.last(), Some(&(len, len)), "{name}");
+        // The read-back covers the unpacked length.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlashEvent::VerifyProgress { bytes_read, total_bytes, .. }
+                if *bytes_read == len && *total_bytes == len
+        )));
+    }
+}
+
+#[test]
+fn a_cut_compressed_image_fails_the_flash() {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(&pattern(500_000)).unwrap();
+    let mut gz = e.finish().unwrap();
+    gz.truncate(gz.len() / 2);
+    let (events, _) = flash_files("os.img.gz", &gz, None);
+    let error = find_error(&events).expect("a cut download must not pass");
+    assert!(error.contains("Read error on image"), "{error}");
+    assert!(!events.iter().any(|e| matches!(e, FlashEvent::Done)));
+}
+
+// ── published checksum ───────────────────────────────────────────────────
+
+/// SHA-256 of "hello".
+const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+#[test]
+fn an_image_that_matches_its_checksum_file_is_flashed() {
+    let sums = format!("{HELLO_SHA256}  os.img\n");
+    let (events, target) = flash_files("os.img", b"hello", Some(("SHA256SUMS", &sums)));
+    assert_eq!(find_error(&events), None);
+    // (a regular-file target keeps its tail, like a drive would)
+    assert_eq!(&target[..5], b"hello");
+    assert!(has_stage(&events, &FlashStage::Checking));
+    assert!(
+        events.iter().any(
+            |e| matches!(e, FlashEvent::Log(m) if m.contains("matches its published checksum"))
+        )
+    );
+    // The check comes before the drive is touched.
+    let at = |stage: FlashStage| {
+        events
+            .iter()
+            .position(|e| matches!(e, FlashEvent::Stage(s) if *s == stage))
+    };
+    assert!(at(FlashStage::Checking) < at(FlashStage::Unmounting));
+}
+
+#[test]
+fn an_image_that_does_not_match_its_checksum_file_is_not_flashed() {
+    let sums = format!("{}  os.img\n", "0".repeat(64));
+    let (events, target) = flash_files("os.img", b"hello", Some(("SHA256SUMS", &sums)));
+    let error = find_error(&events).expect("must fail");
+    assert!(
+        error.contains("does not match its published checksum"),
+        "{error}"
+    );
+    assert!(!has_stage(&events, &FlashStage::Unmounting));
+    assert_eq!(target, b"untouched");
+}
+
+#[test]
+fn without_a_checksum_file_there_is_no_checking_stage() {
+    let (events, _) = flash_files("os.img", b"hello", None);
+    assert!(!has_stage(&events, &FlashStage::Checking));
+    assert_eq!(find_error(&events), None);
 }
 
 #[test]
@@ -1481,7 +1599,7 @@ fn an_unwritable_regular_file_is_not_opened_through_root() {
     std::fs::write(&dev, b"x").unwrap();
     std::fs::set_permissions(&dev, std::fs::Permissions::from_mode(0o400)).unwrap();
     assert!(!is_device_node(dev.to_str().unwrap()));
-    let err = prepare_target(dev.to_str().unwrap(), 1).unwrap_err();
+    let err = prepare_target(dev.to_str().unwrap(), Some(1)).unwrap_err();
     assert!(err.contains("No permission"), "{err}");
 }
 

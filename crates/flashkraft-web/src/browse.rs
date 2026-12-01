@@ -31,8 +31,8 @@ pub struct Listing {
 }
 
 /// `true` for a name the image picker offers — the list shared with the TUI
-/// and GUI ([`flashkraft_core::IMAGE_EXTENSIONS`]). Compressed images are
-/// not on it: they are not unpacked, and the flash refuses them.
+/// and GUI ([`flashkraft_core::IMAGE_EXTENSIONS`]): raw images and the
+/// compressed forms that are unpacked while they are written.
 pub fn is_image_name(name: &str) -> bool {
     flashkraft_core::has_image_extension(name)
 }
@@ -120,7 +120,9 @@ mod tests {
 
     #[test]
     fn image_names_by_extension() {
-        for n in ["a.iso", "A.ISO", "x.img", "d.raw", "z.wic"] {
+        for n in [
+            "a.iso", "A.ISO", "x.img", "d.raw", "z.wic", "x.img.xz", "z.zip",
+        ] {
             assert!(is_image_name(n), "{n}");
         }
         for n in [
@@ -129,9 +131,8 @@ mod tests {
             "noext",
             "a.iso.txt",
             ".iso",
-            "x.img.xz",
             "d.qcow2",
-            "z.zip",
+            "z.7z",
         ] {
             assert!(!is_image_name(n), "{n}");
         }

@@ -26,10 +26,12 @@
 #[macro_use]
 pub mod utils;
 
+pub mod checksum;
 pub mod commands;
 pub mod domain;
 pub mod flash_helper;
 pub mod flash_worker;
+pub mod image_source;
 pub mod mounts;
 pub mod multi_flash;
 pub mod settings;

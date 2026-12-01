@@ -43,7 +43,7 @@ pub(in crate::ui) fn render_select_image(
         Line::from(vec![
             Span::styled("Enter the full path to an ", Style::default().fg(pal.muted)),
             Span::styled(
-                ".iso / .img / .raw",
+                ".iso / .img / .xz / .gz / .zst / .zip",
                 Style::default().fg(pal.border).add_modifier(Modifier::BOLD),
             ),
             Span::styled(

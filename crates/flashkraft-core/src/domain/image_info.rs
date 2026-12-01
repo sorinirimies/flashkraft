@@ -12,7 +12,9 @@ pub struct ImageInfo {
     pub path: PathBuf,
     /// Display name of the file
     pub name: String,
-    /// Size of the file in megabytes
+    /// Size of what is written to the drive, in megabytes: the unpacked
+    /// size of a compressed image when its format records it, else the
+    /// size of the file.
     pub size_mb: f64,
 }
 
@@ -43,9 +45,10 @@ impl ImageInfo {
             .unwrap_or("Unknown")
             .to_string();
 
-        let size_mb = path
-            .metadata()
-            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        // The size that will be written: the unpacked length when the
+        // format records it, else the file's own length (a lower bound).
+        let size_mb = crate::image_source::probe(&path)
+            .map(|p| p.flash_len() as f64 / (1024.0 * 1024.0))
             .unwrap_or(0.0);
 
         Self {
@@ -56,19 +59,31 @@ impl ImageInfo {
     }
 }
 
-/// File extensions every front-end offers in its image picker.
-///
-/// Only formats that are written to the device byte for byte. Compressed
-/// images and virtual-disk containers are not listed: FlashKraft does not
-/// unpack them (see [`ImageFormat`]).
-pub const IMAGE_EXTENSIONS: &[&str] = &["iso", "img", "raw", "bin", "wic"];
+/// Extensions of raw disk images.
+pub const RAW_IMAGE_EXTENSIONS: &[&str] = &["iso", "img", "raw", "bin", "wic"];
 
-/// `true` when `name` ends in one of [`IMAGE_EXTENSIONS`] (case-insensitive).
-pub fn has_image_extension(name: &str) -> bool {
+/// File extensions every front-end offers in its image picker: raw images
+/// and the compressed forms FlashKraft unpacks while it writes
+/// ([`crate::image_source`]).
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "iso", "img", "raw", "bin", "wic", "xz", "gz", "bz2", "zst", "zip",
+];
+
+fn extension_in(name: &str, list: &[&str]) -> bool {
     std::path::Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .is_some_and(|e| list.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// `true` when `name` ends in one of [`IMAGE_EXTENSIONS`] (case-insensitive).
+pub fn has_image_extension(name: &str) -> bool {
+    extension_in(name, IMAGE_EXTENSIONS)
+}
+
+/// `true` when `name` ends in one of [`RAW_IMAGE_EXTENSIONS`].
+pub fn has_raw_image_extension(name: &str) -> bool {
+    extension_in(name, RAW_IMAGE_EXTENSIONS)
 }
 
 /// What the first bytes of an image file say it is.
@@ -80,8 +95,11 @@ pub enum ImageFormat {
     /// optical drive, but most firmware will not boot it from a USB stick
     /// (typical for Windows installation ISOs).
     PlainIso,
-    /// A compressed file or virtual-disk container. Writing it byte for byte
-    /// produces a stick that holds the archive, not the disk in it.
+    /// A compressed image, unpacked while it is written.
+    Compressed(crate::image_source::Compression),
+    /// An archive or virtual-disk container FlashKraft cannot unpack.
+    /// Writing it byte for byte produces a stick that holds the container,
+    /// not the disk in it.
     Packed(&'static str),
 }
 
@@ -89,19 +107,17 @@ impl ImageFormat {
     /// Classify the head of an image. `head` should hold the first 34 KiB
     /// ([`ImageFormat::HEAD_LEN`]); a shorter slice only limits detection.
     pub fn detect(head: &[u8]) -> Self {
-        const MAGIC: &[(&[u8], &str)] = &[
-            (&[0x1f, 0x8b], "gzip"),
-            (&[0xfd, b'7', b'z', b'X', b'Z', 0x00], "xz"),
-            (b"BZh", "bzip2"),
-            (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
-            (b"PK\x03\x04", "zip"),
+        const UNSUPPORTED: &[(&[u8], &str)] = &[
             (&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c], "7z"),
             (b"QFI\xfb", "qcow2"),
             (b"vhdxfile", "vhdx"),
             (b"KDMV", "vmdk"),
             (b"conectix", "vhd"),
         ];
-        if let Some((_, kind)) = MAGIC.iter().find(|(m, _)| head.starts_with(m)) {
+        if let Some(kind) = crate::image_source::Compression::detect(head) {
+            return Self::Compressed(kind);
+        }
+        if let Some((_, kind)) = UNSUPPORTED.iter().find(|(m, _)| head.starts_with(m)) {
             return Self::Packed(kind);
         }
         let iso = head.get(0x8001..0x8006) == Some(b"CD001".as_slice());
@@ -139,8 +155,9 @@ impl ImageFormat {
     pub fn error(self) -> Option<String> {
         match self {
             Self::Packed(kind) => Some(format!(
-                "This is a {kind} file, not a raw disk image. Unpack or convert it first; \
-                 written as it is, the drive would hold the {kind} file and would not boot."
+                "This is a {kind} file, which FlashKraft cannot unpack. Convert it to a raw \
+                 image first; written as it is, the drive would hold the {kind} file and \
+                 would not boot."
             )),
             _ => None,
         }
@@ -198,11 +215,12 @@ mod tests {
     #[test]
     fn picker_extensions() {
         for n in ["a.iso", "A.ISO", "disk.img", "x.raw", "fw.bin", "yocto.wic"] {
-            assert!(has_image_extension(n), "{n}");
+            assert!(has_image_extension(n) && has_raw_image_extension(n), "{n}");
         }
-        for n in [
-            "a.txt", "iso", "a.iso.xz", "a.img.gz", ".iso", "a.zip", "a.qcow2", "a.dmg",
-        ] {
+        for n in ["a.iso.xz", "a.img.gz", "a.img.bz2", "a.img.zst", "a.ZIP"] {
+            assert!(has_image_extension(n) && !has_raw_image_extension(n), "{n}");
+        }
+        for n in ["a.txt", "iso", ".iso", "a.7z", "a.qcow2", "a.dmg", "a.vhdx"] {
             assert!(!has_image_extension(n), "{n}");
         }
     }
@@ -214,16 +232,13 @@ mod tests {
     }
 
     #[test]
-    fn packed_formats_are_recognised_by_content() {
+    fn containers_that_cannot_be_unpacked_are_recognised_by_content() {
         let cases: &[(&[u8], &str)] = &[
-            (&[0x1f, 0x8b, 0x08], "gzip"),
-            (&[0xfd, b'7', b'z', b'X', b'Z', 0x00], "xz"),
-            (b"BZh9", "bzip2"),
-            (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
-            (b"PK\x03\x04", "zip"),
+            (&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c], "7z"),
             (b"QFI\xfb", "qcow2"),
             (b"vhdxfile", "vhdx"),
             (b"KDMV", "vmdk"),
+            (b"conectix", "vhd"),
         ];
         for (magic, kind) in cases {
             let f = ImageFormat::detect(&head_with(magic));
@@ -231,6 +246,23 @@ mod tests {
             assert!(f.error().is_some_and(|e| e.contains(kind)));
             // a short head still shows the magic
             assert_eq!(ImageFormat::detect(magic), ImageFormat::Packed(kind));
+        }
+    }
+
+    #[test]
+    fn compressed_images_are_accepted() {
+        use crate::image_source::Compression;
+        let cases: &[(&[u8], Compression)] = &[
+            (&[0x1f, 0x8b, 0x08], Compression::Gzip),
+            (&[0xfd, b'7', b'z', b'X', b'Z', 0x00], Compression::Xz),
+            (b"BZh9", Compression::Bzip2),
+            (&[0x28, 0xb5, 0x2f, 0xfd], Compression::Zstd),
+            (b"PK\x03\x04", Compression::Zip),
+        ];
+        for (magic, kind) in cases {
+            let f = ImageFormat::detect(&head_with(magic));
+            assert_eq!(f, ImageFormat::Compressed(*kind));
+            assert!(f.error().is_none() && f.warning().is_none());
         }
     }
 
@@ -267,6 +299,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.img.gz");
         std::fs::write(&p, [0x1f, 0x8b, 0x08, 0, 0]).unwrap();
-        assert_eq!(ImageFormat::of_file(&p), ImageFormat::Packed("gzip"));
+        assert_eq!(
+            ImageFormat::of_file(&p),
+            ImageFormat::Compressed(crate::image_source::Compression::Gzip)
+        );
     }
 }

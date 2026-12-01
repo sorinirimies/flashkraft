@@ -14,7 +14,9 @@ ignore = [
 [licenses]
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CC0-1.0", "BSL-1.0",
   # libfuzzer-sys bundles LLVM code (NCSA); webpki-roots ships the Mozilla CA data (CDLA).
-  "NCSA", "CDLA-Permissive-2.0"]
+  "NCSA", "CDLA-Permissive-2.0",
+  # libbz2-rs-sys (the pure-Rust bzip2 decoder) keeps bzip2's own BSD-style license.
+  "bzip2-1.0.6"]
 
 [bans]
 multiple-versions = "warn"

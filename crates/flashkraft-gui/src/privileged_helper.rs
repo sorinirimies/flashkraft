@@ -506,10 +506,10 @@ mod tests {
         );
 
         let packed = HelperRequest {
-            image: image(dir.path(), "a.img.xz", &[0xfd, b'7', b'z', b'X', b'Z', 0]),
+            image: image(dir.path(), "vm.qcow2", b"QFI\xfb\0\0\0\x03"),
             devices: vec!["/dev/sdx".into()],
         };
-        assert!(authorize(&packed, &drives).unwrap_err().contains("xz"));
+        assert!(authorize(&packed, &drives).unwrap_err().contains("qcow2"));
     }
 
     /// The hole this module once had: any user could run the helper flag on

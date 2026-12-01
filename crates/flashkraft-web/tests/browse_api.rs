@@ -136,9 +136,9 @@ fn guarded_endpoints() {
     assert_eq!(st, 200);
     assert!(page.contains("a.iso"), "the chosen image is shown");
 
-    // a compressed image is called out on the page, not offered for flashing
-    let packed = dir.path().join("os.img.xz");
-    std::fs::write(&packed, [0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2]).unwrap();
+    // a virtual disk is called out on the page, not offered for flashing
+    let packed = dir.path().join("vm.qcow2");
+    std::fs::write(&packed, b"QFI\xfb\0\0\0\x03").unwrap();
     let (st, body) = http(
         port,
         "GET",
@@ -147,7 +147,7 @@ fn guarded_endpoints() {
         "",
     );
     assert_eq!(st, 200);
-    assert!(body.contains("xz file"), "{body}");
+    assert!(body.contains("qcow2 file"), "{body}");
     assert!(body.contains("\"image\":null"), "{body}");
 
     for (target, needle) in [

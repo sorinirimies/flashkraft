@@ -27,6 +27,11 @@ serde_json    = { workspace = true }
 
 # ── Crypto ────────────────────────────────────────────────────────────────────
 sha2          = { workspace = true }
+flate2        = { workspace = true }
+lzma-rust2    = { workspace = true }
+ruzstd        = { workspace = true }
+bzip2         = { workspace = true }
+zip           = { workspace = true }
 
 # ── Windows-only system APIs ──────────────────────────────────────────────────
 [target.'cfg(target_os = "windows")'.dependencies]

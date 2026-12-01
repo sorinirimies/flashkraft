@@ -13,6 +13,7 @@ cargo-fuzz = true
 ignored = ["serde"]
 
 [dependencies]
+tempfile = "3"
 libfuzzer-sys = "0.4"
 flashkraft-core = { path = "../crates/flashkraft-core" }
 serde = { version = "1", features = ["derive"] }
@@ -94,5 +95,17 @@ doc = false
 [[bin]]
 name = "helper_wire"
 path = "fuzz_targets/helper_wire.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "image_unpack"
+path = "fuzz_targets/image_unpack.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "checksum_files"
+path = "fuzz_targets/checksum_files.rs"
 test = false
 doc = false

@@ -568,9 +568,9 @@ mod tests {
     #[test]
     fn validate_targets_refuses_a_packed_image() {
         let dir = tempfile::tempdir().unwrap();
-        let image = real_image(dir.path(), "a.img.gz", &[0x1f, 0x8b, 8, 0, 0, 0]);
+        let image = real_image(dir.path(), "vm.qcow2", b"QFI\xfb\0\0\0\x03");
         let err = validate_targets(&image, &["/dev/sdx".to_string()], &[usb("/dev/sdx", 8.0)])
             .unwrap_err();
-        assert!(err.contains("gzip"), "{err}");
+        assert!(err.contains("qcow2"), "{err}");
     }
 }

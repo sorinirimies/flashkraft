@@ -16,4 +16,7 @@ pub use constraints::{
 };
 pub use drive_info::DriveInfo;
 pub use flash_history::{FlashHistoryEntry, MAX_HISTORY_ENTRIES, push_entry as push_history_entry};
-pub use image_info::{IMAGE_EXTENSIONS, ImageFormat, ImageInfo, has_image_extension};
+pub use image_info::{
+    IMAGE_EXTENSIONS, ImageFormat, ImageInfo, RAW_IMAGE_EXTENSIONS, has_image_extension,
+    has_raw_image_extension,
+};

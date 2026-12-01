@@ -13,7 +13,7 @@
 //!    cross-origin without a pre-flight we never grant);
 //! 5. every device is re-detected **on the server** and re-checked with the
 //!    same function as the TUI/GUI (`validate_targets`: no system drives, no
-//!    read-only media, must fit, image not compressed) — the browser's idea
+//!    read-only media, must fit, image of a kind that can be written) — the browser's idea
 //!    of a drive is never trusted;
 //! 6. the caller confirmed the exact number of drives being erased;
 //! 7. no other flash is running.

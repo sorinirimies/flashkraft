@@ -3,13 +3,16 @@ use flashkraft_core::{ImageFormat, has_image_extension};
 use libfuzzer_sys::fuzz_target;
 
 // The first bytes of whatever file the user picks decide whether it is
-// flashed. Detection must be total, and a packed file must always be an
-// error while a raw one never is.
+// flashed. Detection must be total; a container that cannot be unpacked
+// must always be an error, a raw or compressed image never.
 fuzz_target!(|data: &[u8]| {
     let format = ImageFormat::detect(data);
     match format {
         ImageFormat::Packed(kind) => {
             assert!(format.error().is_some_and(|e| e.contains(kind)));
+        }
+        ImageFormat::Compressed(_) => {
+            assert!(format.error().is_none() && format.warning().is_none());
         }
         ImageFormat::PlainIso => {
             assert!(format.error().is_none() && format.warning().is_some());

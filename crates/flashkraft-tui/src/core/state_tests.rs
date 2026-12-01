@@ -1572,12 +1572,12 @@ fn a_stage_after_the_write_completes_the_first_half() {
 #[test]
 fn a_packed_image_is_refused_on_the_first_screen() {
     let dir = tempfile::tempdir().unwrap();
-    let packed = dir.path().join("os.img.gz");
-    std::fs::write(&packed, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
+    let packed = dir.path().join("vm.qcow2");
+    std::fs::write(&packed, b"QFI\xfb\0\0\0\x03").unwrap();
     let mut app = App::new();
     app.image_input = packed.display().to_string();
     let err = app.confirm_image().unwrap_err();
-    assert!(err.contains("gzip"), "{err}");
+    assert!(err.contains("qcow2"), "{err}");
     assert!(app.selected_image.is_none());
     assert_eq!(app.screen, AppScreen::SelectImage);
 }
