@@ -55,8 +55,12 @@ fn main() -> std::io::Result<()> {
     // the flash pipeline. Before the runtime starts any threads. A server
     // that will never write a device (read-only, demo, or reachable from the
     // network) must not ask for a password at all.
-    flashkraft_core::flash_helper::initialize_privileges(needs_root(can_flash, args.demo))
-        .map_err(std::io::Error::other)?;
+    flashkraft_core::flash_helper::initialize_privileges(needs_root(
+        can_flash,
+        // `--demo`, or `FLASHKRAFT_DEMO=1` in the environment.
+        flashkraft_core::commands::demo::is_demo(),
+    ))
+    .map_err(std::io::Error::other)?;
     flashkraft_web::flash::configure(can_flash);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

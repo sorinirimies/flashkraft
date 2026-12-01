@@ -563,3 +563,61 @@ fn a_tool_and_a_flash_do_not_run_at_the_same_time() {
     assert_eq!(server.post("/api/flash/cancel", &token, "{}").0, 200);
     server.wait_until_finished();
 }
+
+/// Demo mode switched on through the environment (not `--demo`) must not
+/// ask for root either: the screenshot scripts and CI use `FLASHKRAFT_DEMO=1`.
+/// A stand-in `sudo` and `pkexec` on the PATH record being asked.
+#[cfg(unix)]
+#[test]
+fn demo_mode_from_the_environment_never_asks_for_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let asked = bin.path().join("asked");
+    for tool in ["sudo", "pkexec"] {
+        let script = bin.path().join(tool);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho {tool} >> {}\nexit 1\n", asked.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flashkraft-web"))
+        .args(["--no-open", "--port", &port.to_string()])
+        .env("FLASHKRAFT_DEMO", "1")
+        .env("FLASHKRAFT_CONFIG_DIR", config.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env_remove("FLASHKRAFT_ESCALATED")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start flashkraft-web");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let up = loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break true;
+        }
+        if child.try_wait().expect("ask after the server").is_some() || Instant::now() > deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(up, "the server did not come up");
+    assert!(
+        !asked.exists(),
+        "root was asked for: {:?}",
+        std::fs::read_to_string(&asked)
+    );
+}
