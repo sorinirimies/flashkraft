@@ -1,6 +1,7 @@
 #![no_main]
 use flashkraft_gui::core::{message::Message, state::FlashKraft};
 use flashkraft_core::domain::DriveInfo;
+use flashkraft_core::{FlashStage, MultiSummary, MultiUpdate};
 use libfuzzer_sys::fuzz_target;
 
 fn drive(n: u8) -> DriveInfo {
@@ -10,9 +11,16 @@ fn drive(n: u8) -> DriveInfo {
     d
 }
 
+fn summary(n: u8) -> MultiSummary {
+    MultiSummary {
+        succeeded: (0..n % 3).map(|i| format!("/dev/sd{}", (b'a' + i) as char)).collect(),
+        failed: (0..n % 2).map(|i| (format!("/dev/sdx{i}"), "boom".to_string())).collect(),
+    }
+}
+
 fn msg(b: [u8; 2]) -> Message {
     let n = b[1];
-    match b[0] % 22 {
+    match b[0] % 27 {
         0 => Message::SelectImageClicked,
         1 => Message::RefreshDrivesClicked,
         2 => Message::UsbHotplugDetected,
@@ -29,11 +37,21 @@ fn msg(b: [u8; 2]) -> Message {
         13 => Message::ImageSelected(None),
         14 => Message::DrivesRefreshed((0..n % 6).map(drive).collect()),
         15 => Message::FlashProgressUpdate(f32::from(n) / 100.0, u64::from(n) << 20, f32::from(n)),
-        16 => Message::VerifyProgressUpdate(f32::from(n) / 255.0, "verify", 1, 0, f32::NAN),
+        16 => Message::VerifyProgressUpdate(f32::from(n) / 255.0, 1, 0, f32::NAN),
         17 => Message::Status(format!("s{n}")),
         18 => Message::FlashCompleted(if n % 2 == 0 { Ok(()) } else { Err("boom".into()) }),
         19 => Message::UpdateCheckCompleted(if n % 2 == 0 { Some("9.9.9".into()) } else { None }),
         20 => Message::DismissUpdateBanner,
+        21 => Message::ConfirmFlash,
+        22 => Message::CancelConfirm,
+        23 => Message::StageChanged(match n % 4 {
+            0 => FlashStage::Writing,
+            1 => FlashStage::Syncing,
+            2 => FlashStage::Verifying,
+            _ => FlashStage::Failed(format!("f{n}")),
+        }),
+        24 => Message::FlashFinished(summary(n)),
+        25 => Message::BatchUpdate(MultiUpdate::Finished(summary(n))),
         _ => Message::FlashProgressUpdate(f32::INFINITY, u64::MAX, -1.0),
     }
 }
@@ -49,6 +67,7 @@ fuzz_target!(|data: &[u8]| {
             std::env::set_var("FLASHKRAFT_DEMO", "1");
             std::env::set_var("HOME", &home);
             std::env::set_var("XDG_CONFIG_HOME", &home);
+            std::env::set_var("FLASHKRAFT_CONFIG_DIR", &home);
         }
     });
     let mut app = FlashKraft::new();

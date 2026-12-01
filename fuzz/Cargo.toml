@@ -78,3 +78,21 @@ name = "web_browse"
 path = "fuzz_targets/web_browse.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "mounts_parse"
+path = "fuzz_targets/mounts_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "image_format"
+path = "fuzz_targets/image_format.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "helper_wire"
+path = "fuzz_targets/helper_wire.rs"
+test = false
+doc = false
