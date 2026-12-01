@@ -77,6 +77,12 @@ pub struct App {
     /// Flashing screen stays until it does: "cancelled" is only shown once
     /// no drive is being written any more.
     pub cancelling: bool,
+    /// A download in progress (the image was given as a URL).
+    pub download: Option<DownloadState>,
+    /// Updates of the running download.
+    pub download_rx: Option<std::sync::mpsc::Receiver<flashkraft_core::download::DownloadUpdate>>,
+    /// Set to stop the running download.
+    pub download_cancel: Arc<AtomicBool>,
     /// A caution about the selected image, shown on the confirmation screen
     /// (e.g. an ISO that will not boot from USB).
     pub image_warning: Option<String>,
@@ -169,6 +175,8 @@ pub struct App {
     pub update_banner: Option<UpdateBanner>,
 }
 
+pub use flashkraft_core::download::DownloadState;
+
 /// State backing the auto-hiding "a new version is available" banner.
 #[derive(Debug)]
 pub struct UpdateBanner {
@@ -248,6 +256,9 @@ impl App {
             flash_progress: 0.0,
             flash_write: 0.0,
             cancelling: false,
+            download: None,
+            download_rx: None,
+            download_cancel: Arc::new(AtomicBool::new(false)),
             image_warning: None,
             flash_bytes: 0,
             flash_speed: 0.0,
@@ -653,6 +664,11 @@ impl App {
     ///
     /// Returns `Err` with a human-readable message if the path is invalid.
     pub fn confirm_image(&mut self) -> Result<(), String> {
+        // A URL is downloaded first; `poll_download` comes back here with
+        // the path of the finished file.
+        if flashkraft_core::download::is_url(&self.image_input) {
+            return self.start_download();
+        }
         let path = PathBuf::from(self.image_input.trim());
         if !path.exists() {
             return Err(format!("File not found: {}", path.display()));
@@ -864,6 +880,81 @@ impl App {
         }
     }
 
+    // ── Download (image given as a URL) ──────────────────────────────────────
+
+    /// Start downloading the URL in the image field.
+    fn start_download(&mut self) -> Result<(), String> {
+        let url = self.image_input.trim().to_string();
+        let dir = flashkraft_core::download::downloads_dir().ok_or_else(|| {
+            "No directory to download to (set FLASHKRAFT_DOWNLOAD_DIR)".to_string()
+        })?;
+        self.download_cancel = Arc::new(AtomicBool::new(false));
+        self.download_rx = Some(flashkraft_core::download::spawn_download(
+            &url,
+            &dir,
+            self.download_cancel.clone(),
+        ));
+        self.download = Some(DownloadState::new(&url));
+        Ok(())
+    }
+
+    /// Ask the running download to stop. What was fetched is kept and the
+    /// next attempt continues from there.
+    pub fn cancel_download(&mut self) {
+        self.download_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Drain the download's updates; called every tick.
+    pub fn poll_download(&mut self) {
+        use flashkraft_core::download::{CANCELLED_MSG, DownloadUpdate};
+        let Some(rx) = self.download_rx.take() else {
+            return;
+        };
+        loop {
+            let update = match rx.try_recv() {
+                Ok(update) => update,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.download_rx = Some(rx);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    DownloadUpdate::Failed("The download ended unexpectedly".to_string())
+                }
+            };
+            match update {
+                DownloadUpdate::Progress { .. } | DownloadUpdate::Message(_) => {
+                    if let Some(state) = self.download.as_mut() {
+                        state.apply(&update);
+                    }
+                }
+                DownloadUpdate::Done(path) => {
+                    self.download = None;
+                    // The field now holds the local file: go on as if the
+                    // user had typed its path.
+                    self.image_input = path.display().to_string();
+                    self.image_cursor = self.image_input.chars().count();
+                    match self.confirm_image() {
+                        Ok(()) => self.start_drive_detection(),
+                        Err(message) => {
+                            self.error_message = message;
+                            self.screen = AppScreen::Error;
+                        }
+                    }
+                    return;
+                }
+                DownloadUpdate::Failed(message) => {
+                    self.download = None;
+                    // A cancel is the user's own doing: back to the field.
+                    if message != CANCELLED_MSG {
+                        self.error_message = message;
+                        self.screen = AppScreen::Error;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     /// Advance from drive-info to the confirmation screen.
     pub fn advance_to_confirm(&mut self) {
         self.screen = AppScreen::ConfirmFlash;
@@ -1000,6 +1091,8 @@ impl App {
     /// dropping it here would silently end hotplug detection), a pending
     /// update check and its banner.
     pub fn reset(&mut self) {
+        // A download nobody waits for any more must not keep running.
+        self.download_cancel.store(true, Ordering::SeqCst);
         let hotplug_rx = self.hotplug_rx.take();
         let update_check_rx = self.update_check_rx.take();
         let update_banner = self.update_banner.take();

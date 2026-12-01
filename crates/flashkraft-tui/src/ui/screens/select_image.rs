@@ -35,15 +35,18 @@ pub(in crate::ui) fn render_select_image(
         ])
         .split(body);
 
-    // Recent flashes, in the space under the input field when there is some.
-    render_recent_flashes(app, frame, rows[3], pal);
+    // Under the input field: the running download, else recent flashes.
+    match &app.download {
+        Some(download) => render_download(download, frame, rows[3], pal),
+        None => render_recent_flashes(app, frame, rows[3], pal),
+    }
 
     // Instruction panel
     let instr = Paragraph::new(vec![
         Line::from(vec![
             Span::styled("Enter the full path to an ", Style::default().fg(pal.muted)),
             Span::styled(
-                ".iso / .img / .xz / .gz / .zst / .zip",
+                ".iso / .img / .xz / .gz / .zst / .zip — or an https:// URL",
                 Style::default().fg(pal.border).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -110,6 +113,51 @@ pub(in crate::ui) fn render_select_image(
         .style(Style::default().fg(pal.foreground))
         .block(themed_block!(mode_label, border_color, border_color));
     frame.render_widget(input_para, rows[2]);
+}
+
+/// The running download: name, bar, speed and the latest log line.
+fn render_download(
+    download: &crate::core::state::DownloadState,
+    frame: &mut Frame,
+    area: Rect,
+    pal: &tui_nuances::Theme,
+) {
+    if area.height < 5 {
+        return;
+    }
+    let area = Rect {
+        y: area.y + 1,
+        height: 4,
+        ..area
+    };
+    let block = themed_block!(
+        format!(" \u{2b07}  Downloading {} ", download.name),
+        pal.accent,
+        pal.accent
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // A bar as wide as the panel, filled to the fraction (empty while the
+    // size is unknown).
+    let width = usize::from(inner.width);
+    let filled = ((download.fraction().unwrap_or(0.0) * width as f64) as usize).min(width);
+    let bar = Line::from(vec![
+        Span::styled("\u{2501}".repeat(filled), Style::default().fg(pal.accent)),
+        Span::styled(
+            "\u{2501}".repeat(width - filled),
+            Style::default().fg(pal.muted),
+        ),
+    ]);
+    let status = Line::from(vec![
+        Span::styled(
+            format!(" {}  ", download.summary()),
+            Style::default().fg(pal.foreground),
+        ),
+        Span::styled(download.message.clone(), Style::default().fg(pal.muted)),
+        Span::styled("  (Esc stops)", Style::default().fg(pal.muted)),
+    ]);
+    frame.render_widget(Paragraph::new(vec![bar, status]), inner);
 }
 
 /// Lines the "Recent flashes" panel needs to be worth drawing: one entry

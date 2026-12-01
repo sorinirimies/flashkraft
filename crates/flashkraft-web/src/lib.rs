@@ -32,6 +32,7 @@ pub mod app;
 pub mod browse;
 pub mod components;
 pub mod data;
+pub mod fetch;
 pub mod flash;
 pub mod pages;
 pub mod params;

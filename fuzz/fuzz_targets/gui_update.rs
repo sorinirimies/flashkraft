@@ -1,6 +1,7 @@
 #![no_main]
 use flashkraft_gui::core::{message::Message, state::FlashKraft};
 use flashkraft_core::domain::DriveInfo;
+use flashkraft_core::download::DownloadUpdate;
 use flashkraft_core::{FlashStage, MultiSummary, MultiUpdate};
 use libfuzzer_sys::fuzz_target;
 
@@ -20,7 +21,7 @@ fn summary(n: u8) -> MultiSummary {
 
 fn msg(b: [u8; 2]) -> Message {
     let n = b[1];
-    match b[0] % 27 {
+    match b[0] % 31 {
         0 => Message::SelectImageClicked,
         1 => Message::RefreshDrivesClicked,
         2 => Message::UsbHotplugDetected,
@@ -52,6 +53,19 @@ fn msg(b: [u8; 2]) -> Message {
         }),
         24 => Message::FlashFinished(summary(n)),
         25 => Message::BatchUpdate(MultiUpdate::Finished(summary(n))),
+        // (DownloadClicked is left out: it would start a real download.)
+        26 => Message::UrlInputChanged(format!("https://example.org/{n}.iso")),
+        27 => Message::CancelDownload,
+        28 => Message::DownloadUpdate(DownloadUpdate::Progress {
+            bytes: u64::from(n),
+            total: (n % 2 == 0).then_some(u64::from(n / 2)),
+            speed_mb_s: f32::NAN,
+        }),
+        29 => Message::DownloadUpdate(match n % 3 {
+            0 => DownloadUpdate::Failed(format!("f{n}")),
+            1 => DownloadUpdate::Done(format!("/nonexistent/{n}.img").into()),
+            _ => DownloadUpdate::Message(format!("m{n}")),
+        }),
         _ => Message::FlashProgressUpdate(f32::INFINITY, u64::MAX, -1.0),
     }
 }

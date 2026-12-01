@@ -527,4 +527,33 @@ mod responsive_tests {
         app.file_op_status = "Yanked: a.iso".into();
         assert!(draw(&mut app, 120, 40).contains("Yanked"));
     }
+
+    #[test]
+    fn a_running_download_is_shown_on_the_first_screen() {
+        let mut app = App::new();
+        app.download = Some(crate::core::state::DownloadState {
+            name: "debian-13.iso".into(),
+            bytes: 300 * 1024 * 1024,
+            total: Some(600 * 1024 * 1024),
+            speed_mb_s: 12.5,
+            message: "Found the publisher's checksum".into(),
+        });
+        let out = draw(&mut app, 120, 40);
+        assert!(out.contains("Downloading debian-13.iso"), "{out}");
+        assert!(
+            out.contains("50%") && out.contains("300 / 600 MiB"),
+            "{out}"
+        );
+        assert!(
+            out.contains("12.5 MB/s") && out.contains("checksum"),
+            "{out}"
+        );
+
+        // Size unknown: an amount, no percentage.
+        app.download.as_mut().unwrap().total = None;
+        let out = draw(&mut app, 120, 40);
+        assert!(out.contains("300 MiB") && !out.contains('%'), "{out}");
+        // No room: nothing drawn, nothing broken.
+        let _ = draw(&mut app, 120, 14);
+    }
 }

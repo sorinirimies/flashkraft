@@ -6,7 +6,7 @@
 //! the step indicator — there is no separate row of near-identical cards
 //! duplicating it above.
 
-use iced::widget::{button, column, container, row, text};
+use iced::widget::{button, column, container, progress_bar, row, text, text_input};
 use iced::{Alignment, Element, Length, Theme};
 
 use crate::core::message::Message;
@@ -28,6 +28,8 @@ pub fn view_buttons<'a>(
     selected_target: &'a Option<DriveInfo>,
     marked: &'a [DriveInfo],
     is_ready_to_flash: bool,
+    url_input: &'a str,
+    download: &'a Option<flashkraft_core::download::DownloadState>,
     m: crate::ui::layout::Metrics,
 ) -> Element<'a, Message> {
     let has_image = selected_image.is_some();
@@ -52,7 +54,7 @@ pub fn view_buttons<'a>(
             .into()
     };
 
-    let mut content = column![buttons]
+    let mut content = column![buttons, view_url_row(url_input, download)]
         .spacing(style::SPACE_MD)
         .align_x(Alignment::Center);
 
@@ -70,6 +72,65 @@ pub fn view_buttons<'a>(
         .width(Length::Fill)
         .center_x(Length::Fill)
         .into()
+}
+
+/// Widest the URL row gets.
+const URL_ROW_WIDTH: f32 = 560.0;
+
+/// Under the chooser cards: a field to flash from a URL, or — while one is
+/// being fetched — its progress and a way to stop it.
+fn view_url_row<'a>(
+    url_input: &'a str,
+    download: &'a Option<flashkraft_core::download::DownloadState>,
+) -> Element<'a, Message> {
+    let body: Element<'a, Message> = match download {
+        Some(download) => {
+            let bar = progress_bar(0.0..=1.0, download.fraction().unwrap_or(0.0) as f32).girth(6);
+            let status = row![
+                text(format!(
+                    "Downloading {}  —  {}",
+                    download.name,
+                    download.summary()
+                ))
+                .size(12),
+                iced::widget::Space::new().width(Length::Fill),
+                button(text("Stop").size(12))
+                    .on_press(Message::CancelDownload)
+                    .padding([4, 12])
+                    .style(style::ghost_button),
+            ]
+            .spacing(style::SPACE_SM)
+            .align_y(Alignment::Center);
+            column![
+                status,
+                bar,
+                text(download.message.clone())
+                    .size(11)
+                    .style(style::muted_text),
+            ]
+            .spacing(4)
+            .into()
+        }
+        None => {
+            let ready = flashkraft_core::download::is_url(url_input);
+            let field = text_input("…or paste an image URL (https://…)", url_input)
+                .on_input(Message::UrlInputChanged)
+                .on_submit(Message::DownloadClicked)
+                .size(13)
+                .padding(8);
+            let mut fetch = button(text("Download").size(13))
+                .padding([8, 14])
+                .style(style::ghost_button);
+            if ready {
+                fetch = fetch.on_press(Message::DownloadClicked);
+            }
+            row![field, fetch]
+                .spacing(style::SPACE_SM)
+                .align_y(Alignment::Center)
+                .into()
+        }
+    };
+    container(body).max_width(URL_ROW_WIDTH).into()
 }
 
 /// A compact icon-badge-left, text-right chooser card.

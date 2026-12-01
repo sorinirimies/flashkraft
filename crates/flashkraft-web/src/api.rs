@@ -78,6 +78,37 @@ async fn flash_cancel(cx: &Cx) -> Result<Reply> {
     Ok(reply(Ok(())))
 }
 
+/// The image download, if any (read-only, no token needed).
+#[route(GET "/api/download")]
+async fn download_status() -> Result<Json<crate::fetch::DownloadStatus>> {
+    Ok(Json(crate::fetch::manager().status()))
+}
+
+/// Download an image from a URL. See [`crate::fetch`].
+#[route(POST "/api/download")]
+async fn download_start(cx: &Cx, Json(req): Json<crate::fetch::DownloadRequest>) -> Result<Reply> {
+    if let Err(e) = guard(cx) {
+        return Ok(reply(Err(e)));
+    }
+    let Some(dir) = flashkraft_core::download::downloads_dir() else {
+        return Ok(reply(Err(Reject {
+            status: 500,
+            message: "no directory to download to (set FLASHKRAFT_DOWNLOAD_DIR)".into(),
+        })));
+    };
+    Ok(reply(crate::fetch::manager().start(&req.url, &dir)))
+}
+
+/// Stop the running download.
+#[route(POST "/api/download/cancel")]
+async fn download_cancel(cx: &Cx) -> Result<Reply> {
+    if let Err(e) = guard(cx) {
+        return Ok(reply(Err(e)));
+    }
+    crate::fetch::manager().cancel();
+    Ok(reply(Ok(())))
+}
+
 #[route(GET "/flash.js")]
 async fn flash_js() -> Result<Js<&'static str>> {
     Ok(Js(flash::SCRIPT))

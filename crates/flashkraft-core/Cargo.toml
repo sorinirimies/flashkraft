@@ -32,6 +32,7 @@ lzma-rust2    = { workspace = true }
 ruzstd        = { workspace = true }
 bzip2         = { workspace = true }
 zip           = { workspace = true }
+reqwest       = { workspace = true }
 
 # ── Windows-only system APIs ──────────────────────────────────────────────────
 [target.'cfg(target_os = "windows")'.dependencies]

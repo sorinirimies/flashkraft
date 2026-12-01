@@ -143,6 +143,24 @@ pub struct FlashKraft {
     /// Whether the Settings panel is open (overlays everything else).
     pub show_settings: bool,
 
+    /// The "image URL" field.
+    pub url_input: String,
+
+    /// A download in progress; `None` when there is none. While it is
+    /// `Some`, the download subscription runs.
+    pub download: Option<flashkraft_core::download::DownloadState>,
+
+    /// What is being downloaded, and where to (the subscription's identity,
+    /// kept apart from the editable field).
+    pub download_url: String,
+    pub download_dir: std::path::PathBuf,
+
+    /// Set to stop the running download.
+    pub download_cancel: Arc<AtomicBool>,
+
+    /// Incremented per download attempt (a fresh stream for each).
+    pub download_run_id: u64,
+
     /// Recent flashes of all three front-ends, newest first — read from disk
     /// each time the Settings panel opens.
     pub history: Vec<flashkraft_core::FlashHistoryEntry>,
@@ -224,6 +242,12 @@ impl FlashKraft {
             ui_scale,
             show_about: false,
             show_settings: false,
+            url_input: String::new(),
+            download: None,
+            download_url: String::new(),
+            download_dir: std::path::PathBuf::new(),
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            download_run_id: 0,
             history: Vec::new(),
         };
         if flashkraft_core::commands::demo::is_demo() {
@@ -504,6 +528,19 @@ impl FlashKraft {
             } else {
                 updates.map(crate::core::flash_runner::single_flash_message)
             });
+        }
+
+        // ── Image download ────────────────────────────────────────────────────
+        if self.download.is_some() {
+            subscriptions.push(
+                crate::core::download_runner::download_updates(
+                    self.download_url.clone(),
+                    self.download_dir.clone(),
+                    self.download_cancel.clone(),
+                    self.download_run_id,
+                )
+                .map(Message::DownloadUpdate),
+            );
         }
 
         // Animation tick — always active for progress-line glow and spinner effects

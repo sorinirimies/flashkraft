@@ -46,6 +46,14 @@ pub enum Message {
     /// User clicked to close the device selection view
     CloseDeviceSelection,
 
+    /// The text in the "image URL" field changed
+    UrlInputChanged(String),
+    /// User asked to download the URL in the field
+    DownloadClicked,
+    /// User asked to stop the running download
+    CancelDownload,
+    /// Progress, a log line or the verdict of the running download
+    DownloadUpdate(flashkraft_core::download::DownloadUpdate),
     /// User clicked the "Flash" button — opens the confirmation dialog
     FlashClicked,
     /// User confirmed the dialog: start erasing the listed drives

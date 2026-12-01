@@ -866,3 +866,148 @@ fn test_noop_does_nothing() {
     let _ = update(&mut state, Message::Noop);
     assert_eq!(state.ui_scale, before);
 }
+
+// ── flash from a URL ─────────────────────────────────────────────────────────
+
+mod download {
+    use super::*;
+    use flashkraft_core::download::{CANCELLED_MSG, DownloadState, DownloadUpdate};
+    use std::sync::atomic::Ordering;
+
+    fn downloading() -> FlashKraft {
+        let mut state = isolated_state();
+        state.url_input = "https://example.org/os.img".into();
+        state.download = Some(DownloadState::new(&state.url_input));
+        state
+    }
+
+    #[test]
+    fn only_a_url_starts_a_download() {
+        let mut state = isolated_state();
+        for not_a_url in ["", "/home/me/a.iso", "ftp://example.org/a.iso"] {
+            state.url_input = not_a_url.into();
+            let _ = update(&mut state, Message::DownloadClicked);
+            assert!(state.download.is_none(), "{not_a_url:?}");
+            assert!(state.error_message.is_some());
+        }
+        assert_eq!(state.download_run_id, 0);
+    }
+
+    #[test]
+    fn a_url_starts_a_download_with_a_fresh_identity() {
+        let mut state = isolated_state();
+        state.error_message = Some("old".into());
+        state.url_input = "  https://example.org/pub/debian.iso  ".into();
+        let _ = update(&mut state, Message::DownloadClicked);
+
+        // (No download directory on this machine: the only other outcome.)
+        let Some(download) = &state.download else {
+            assert!(
+                state
+                    .error_message
+                    .as_ref()
+                    .unwrap()
+                    .contains("FLASHKRAFT_DOWNLOAD_DIR")
+            );
+            return;
+        };
+        assert_eq!(download.name, "debian.iso");
+        assert_eq!(state.download_url, "https://example.org/pub/debian.iso");
+        assert_eq!(state.download_run_id, 1);
+        assert!(state.error_message.is_none());
+        assert!(!state.download_cancel.load(Ordering::SeqCst));
+
+        // A second click while it runs changes nothing.
+        let _ = update(&mut state, Message::DownloadClicked);
+        assert_eq!(state.download_run_id, 1);
+    }
+
+    #[test]
+    fn the_field_is_locked_while_its_download_runs() {
+        let mut state = isolated_state();
+        let _ = update(&mut state, Message::UrlInputChanged("https://a".into()));
+        assert_eq!(state.url_input, "https://a");
+
+        let mut state = downloading();
+        let _ = update(&mut state, Message::UrlInputChanged("other".into()));
+        assert_eq!(state.url_input, "https://example.org/os.img");
+    }
+
+    #[test]
+    fn progress_and_log_lines_are_folded_in() {
+        let mut state = downloading();
+        let _ = update(
+            &mut state,
+            Message::DownloadUpdate(DownloadUpdate::Progress {
+                bytes: 1,
+                total: Some(4),
+                speed_mb_s: 2.0,
+            }),
+        );
+        let _ = update(
+            &mut state,
+            Message::DownloadUpdate(DownloadUpdate::Message("checksum found".into())),
+        );
+        let download = state.download.as_ref().unwrap();
+        assert_eq!(download.fraction(), Some(0.25));
+        assert_eq!(download.message, "checksum found");
+    }
+
+    #[test]
+    fn a_finished_download_is_selected_like_a_picked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("os.img");
+        std::fs::write(&image, [0u8; 4096]).unwrap();
+        let mut state = downloading();
+
+        let _ = update(
+            &mut state,
+            Message::DownloadUpdate(DownloadUpdate::Done(image.clone())),
+        );
+
+        assert!(state.download.is_none());
+        assert_eq!(state.selected_image.as_ref().unwrap().path, image);
+        assert!(state.url_input.is_empty(), "the field is free again");
+        assert!(state.error_message.is_none());
+    }
+
+    #[test]
+    fn a_downloaded_container_is_refused_like_a_picked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("vm.qcow2");
+        std::fs::write(&image, b"QFI\xfb\0\0\0\x03").unwrap();
+        let mut state = downloading();
+        let _ = update(
+            &mut state,
+            Message::DownloadUpdate(DownloadUpdate::Done(image)),
+        );
+        assert!(state.selected_image.is_none());
+        assert!(state.error_message.as_ref().unwrap().contains("qcow2"));
+    }
+
+    #[test]
+    fn a_failure_is_shown_and_a_cancel_is_not() {
+        let mut state = downloading();
+        let _ = update(
+            &mut state,
+            Message::DownloadUpdate(DownloadUpdate::Failed("the server answered 404".into())),
+        );
+        assert!(state.download.is_none());
+        assert!(state.error_message.as_ref().unwrap().contains("404"));
+
+        let mut state = downloading();
+        let _ = update(&mut state, Message::CancelDownload);
+        assert!(state.download_cancel.load(Ordering::SeqCst));
+        assert!(state.download.is_some(), "shown until it has stopped");
+        let _ = update(
+            &mut state,
+            Message::DownloadUpdate(DownloadUpdate::Failed(CANCELLED_MSG.into())),
+        );
+        assert!(state.download.is_none());
+        assert!(state.error_message.is_none());
+        assert_eq!(
+            state.url_input, "https://example.org/os.img",
+            "kept, to continue later"
+        );
+    }
+}

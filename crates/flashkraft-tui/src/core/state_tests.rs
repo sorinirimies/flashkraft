@@ -1669,3 +1669,121 @@ fn a_running_batch_keeps_its_marks_through_a_refresh() {
     refresh(&mut app, vec![]);
     assert_eq!(app.marked_drives, ["/dev/sdb"]);
 }
+
+// ── download (image given as a URL) ──────────────────────────────────────────
+
+use flashkraft_core::download::DownloadUpdate;
+
+/// An app with a download running, and the sender that feeds it.
+fn downloading_app() -> (App, std::sync::mpsc::Sender<DownloadUpdate>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new();
+    app.image_input = "https://example.org/os.img".into();
+    app.download_rx = Some(rx);
+    app.download = Some(DownloadState {
+        name: "os.img".into(),
+        ..DownloadState::default()
+    });
+    (app, tx)
+}
+
+#[test]
+fn download_progress_and_messages_are_shown() {
+    let (mut app, tx) = downloading_app();
+    tx.send(DownloadUpdate::Progress {
+        bytes: 50,
+        total: Some(200),
+        speed_mb_s: 3.5,
+    })
+    .unwrap();
+    tx.send(DownloadUpdate::Message("Continuing the download".into()))
+        .unwrap();
+    app.poll_download();
+    let state = app.download.as_ref().expect("still downloading");
+    assert_eq!(state.fraction(), Some(0.25));
+    assert_eq!(state.speed_mb_s, 3.5);
+    assert_eq!(state.message, "Continuing the download");
+    assert_eq!(app.screen, AppScreen::SelectImage);
+
+    // Without a size there is no fraction.
+    assert_eq!(DownloadState::default().fraction(), None);
+}
+
+#[tokio::test]
+async fn a_finished_download_becomes_the_selected_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("os.img");
+    std::fs::write(&image, [0u8; 4096]).unwrap();
+    let (mut app, tx) = downloading_app();
+    tx.send(DownloadUpdate::Done(image.clone())).unwrap();
+
+    app.poll_download();
+
+    assert!(app.download.is_none() && app.download_rx.is_none());
+    assert_eq!(app.image_input, image.display().to_string());
+    assert_eq!(app.selected_image.as_ref().unwrap().path, image);
+    assert_eq!(app.screen, AppScreen::SelectDrive);
+    assert!(app.drives_loading, "drive detection started");
+}
+
+#[test]
+fn a_failed_download_is_an_error_but_a_cancelled_one_is_not() {
+    let (mut app, tx) = downloading_app();
+    tx.send(DownloadUpdate::Failed(
+        "Download failed: the server answered 404".into(),
+    ))
+    .unwrap();
+    app.poll_download();
+    assert_eq!(app.screen, AppScreen::Error);
+    assert!(app.error_message.contains("404"));
+    assert!(app.download.is_none());
+
+    let (mut app, tx) = downloading_app();
+    app.cancel_download();
+    assert!(app.download_cancel.load(Ordering::SeqCst));
+    assert!(
+        app.download.is_some(),
+        "shown until the download has stopped"
+    );
+    tx.send(DownloadUpdate::Failed(
+        flashkraft_core::download::CANCELLED_MSG.into(),
+    ))
+    .unwrap();
+    app.poll_download();
+    assert_eq!(app.screen, AppScreen::SelectImage, "back to the field");
+    assert!(app.download.is_none());
+    assert_eq!(
+        app.image_input, "https://example.org/os.img",
+        "the URL stays"
+    );
+}
+
+#[test]
+fn a_download_that_ends_without_a_word_is_an_error() {
+    let (mut app, tx) = downloading_app();
+    drop(tx);
+    app.poll_download();
+    assert_eq!(app.screen, AppScreen::Error);
+    assert!(app.error_message.contains("ended unexpectedly"));
+}
+
+#[test]
+fn a_downloaded_file_that_cannot_be_flashed_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("vm.qcow2");
+    std::fs::write(&image, b"QFI\xfb\0\0\0\x03").unwrap();
+    let (mut app, tx) = downloading_app();
+    tx.send(DownloadUpdate::Done(image)).unwrap();
+    app.poll_download();
+    assert_eq!(app.screen, AppScreen::Error);
+    assert!(app.error_message.contains("qcow2"));
+}
+
+#[test]
+fn reset_stops_a_running_download() {
+    let (mut app, _tx) = downloading_app();
+    let cancel = app.download_cancel.clone();
+    app.reset();
+    assert!(cancel.load(Ordering::SeqCst));
+    assert!(app.download.is_none());
+}

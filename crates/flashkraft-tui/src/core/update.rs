@@ -125,6 +125,13 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 // ---------------------------------------------------------------------------
 
 fn handle_select_image(app: &mut App, key: KeyEvent) -> bool {
+    // While an image downloads, the only thing to do is to stop it.
+    if app.download.is_some() {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('c')) {
+            app.cancel_download();
+        }
+        return true;
+    }
     match app.input_mode {
         InputMode::Editing => match key.code {
             // Open the interactive file browser.

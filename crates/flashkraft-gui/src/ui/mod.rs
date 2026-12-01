@@ -116,6 +116,8 @@ fn view_main_sized(state: &FlashKraft, m: layout::Metrics) -> Element<'_, Messag
         &state.selected_target,
         &state.marked_targets,
         state.is_ready_to_flash(),
+        &state.url_input,
+        &state.download,
         m,
     );
     let drives_panel = components::drives_panel::view_drives_panel(
@@ -226,6 +228,16 @@ mod tests {
             let _ = view_main_sized(&state, metrics); // batch
             state.device_selection_open = true;
             let _ = view_main_sized(&state, metrics); // picker
+            state.device_selection_open = false;
+            state.url_input = "https://example.org/os.img".into();
+            let _ = view_main_sized(&state, metrics); // URL typed
+            let mut download = flashkraft_core::download::DownloadState::new(&state.url_input);
+            state.download = Some(download.clone());
+            let _ = view_main_sized(&state, metrics); // downloading, size unknown
+            download.total = Some(100);
+            download.bytes = 40;
+            state.download = Some(download);
+            let _ = view_main_sized(&state, metrics); // downloading
         }
     }
 

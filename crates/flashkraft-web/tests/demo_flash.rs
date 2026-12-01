@@ -70,6 +70,7 @@ impl Server {
             .args(["--demo", "--no-open", "--port", &port.to_string()])
             .args(extra)
             .env("FLASHKRAFT_CONFIG_DIR", config.path())
+            .env("FLASHKRAFT_DOWNLOAD_DIR", config.path().join("downloads"))
             .env("FLASHKRAFT_DEMO_STEP_MS", step_ms)
             .env_remove("FLASHKRAFT_WEB_ASSETS")
             .stdin(Stdio::null())
@@ -285,4 +286,98 @@ fn the_binary_lists_its_themes() {
         String::from_utf8_lossy(&out.stdout).lines().count(),
         flashkraft_core::THEME_COUNT
     );
+}
+
+/// Serves `body` at any path, once per connection, on a free port.
+fn serve_file(body: Vec<u8>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 2048];
+            let n = stream.read(&mut request).unwrap_or(0);
+            let head_only = request[..n].starts_with(b"HEAD");
+            let wanted = String::from_utf8_lossy(&request[..n]).contains(" /os.img ");
+            let (status, payload): (&str, &[u8]) = if wanted {
+                ("200 OK", &body)
+            } else {
+                ("404 Not Found", b"")
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .as_bytes(),
+            );
+            if !head_only {
+                let _ = stream.write_all(payload);
+            }
+        }
+    });
+    port
+}
+
+/// The whole "flash from a URL" path: the server downloads the image, and
+/// the file it reports is flashed.
+#[test]
+fn an_image_is_downloaded_from_a_url_and_then_flashed() {
+    let server = Server::start("1", &[]);
+    let token = server.token();
+    let image = vec![7u8; 300_000];
+    let origin = serve_file(image.clone());
+    let url = format!("http://127.0.0.1:{origin}/os.img");
+
+    // Nothing yet; and the guards are those of flashing.
+    let (_, body) = server.get("/api/download");
+    assert!(body.contains("\"present\":false"), "{body}");
+    let (status, _) = http(
+        server.port,
+        "POST",
+        "/api/download",
+        &[("content-type", "application/json")],
+        &serde_json::json!({ "url": url }).to_string(),
+    );
+    assert_eq!(status, 403, "no token, no download");
+    let (status, body) = server.post(
+        "/api/download",
+        &token,
+        &serde_json::json!({ "url": "file:///etc/passwd" }).to_string(),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = server.post(
+        "/api/download",
+        &token,
+        &serde_json::json!({ "url": url }).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let (_, body) = server.get("/api/download");
+        let status: serde_json::Value = serde_json::from_str(&body).expect("status is JSON");
+        if status["present"] == true && status["running"] == false {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the download never finished: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(done["error"], serde_json::Value::Null, "{done}");
+    let path = done["path"]
+        .as_str()
+        .expect("a finished download has a path");
+    assert!(path.ends_with("downloads/os.img"), "{path}");
+    assert!(std::fs::read(path).expect("the downloaded file") == image);
+
+    // The downloaded file is an image like any other.
+    let (status, body) = server.post("/api/flash", &token, &start_request(path, &["/dev/sdb"], 1));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.wait_until_finished()["done"], 1);
+
+    // Nothing to stop any more; the route still answers.
+    assert_eq!(server.post("/api/download/cancel", &token, "{}").0, 200);
 }

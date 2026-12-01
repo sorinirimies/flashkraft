@@ -1712,6 +1712,7 @@ dependencies = [
  "futures",
  "lzma-rust2",
  "nix 0.31.4",
+ "reqwest",
  "ruzstd",
  "serde",
  "serde_json",

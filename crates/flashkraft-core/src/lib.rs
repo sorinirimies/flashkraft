@@ -29,6 +29,7 @@ pub mod utils;
 pub mod checksum;
 pub mod commands;
 pub mod domain;
+pub mod download;
 pub mod flash_helper;
 pub mod flash_worker;
 pub mod image_source;

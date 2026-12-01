@@ -21,6 +21,7 @@
 //! - Drive detection — also in `flashkraft-core::commands::drive_detection`.
 
 pub mod commands;
+pub mod download_runner;
 pub mod flash_runner;
 pub mod message;
 pub mod state;

@@ -1183,3 +1183,36 @@ fn theme_panel_intercepts_jk_even_on_complete_screen() {
         "j must NOT scroll USB contents while panel is open"
     );
 }
+
+// ── download in progress ─────────────────────────────────────────────────────
+
+#[test]
+fn while_downloading_only_stop_keys_do_anything() {
+    use std::sync::atomic::Ordering;
+    let mut app = App::new();
+    app.image_input = "https://example.org/os.img".into();
+    app.download = Some(crate::core::state::DownloadState::default());
+
+    // Typing and Enter are swallowed: the field must not change under a
+    // running download, and a second download must not start.
+    for code in [
+        KeyCode::Char('x'),
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Backspace,
+    ] {
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(code, KeyModifiers::NONE)
+        ));
+    }
+    assert_eq!(app.image_input, "https://example.org/os.img");
+    assert_eq!(app.screen, AppScreen::SelectImage);
+    assert!(!app.should_quit);
+    assert!(!app.download_cancel.load(Ordering::SeqCst));
+
+    // Esc stops the download; it does not quit the program.
+    handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.download_cancel.load(Ordering::SeqCst));
+    assert!(!app.should_quit);
+}

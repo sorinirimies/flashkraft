@@ -59,7 +59,10 @@
     }
     const pick = el('button', 'ghost', '📂 Choose image…');
     pick.addEventListener('click', () => openBrowser(imageInput()?.value || ''));
-    bar.append(pick);
+    const fromUrl = el('button', 'ghost', '⬇ From URL…');
+    fromUrl.disabled = !!lastDownload?.running;
+    fromUrl.addEventListener('click', urlDialog);
+    bar.append(pick, fromUrl);
     const n = selected.size;
     const btn = el('button', 'flash-go', n ? `⚡ Flash ${n} drive${n > 1 ? 's' : ''}` : '⚡ Flash');
     btn.disabled = !n || !imagePath() || running;
@@ -128,7 +131,7 @@
   }
 
   function chooseImage(path) {
-    dlg.close();
+    if (dlg.open) dlg.close();
     const input = imageInput();
     if (!input) return;
     input.value = path;
@@ -136,6 +139,92 @@
     // Live mode listens for `change`; static mode has a real form to submit.
     input.dispatchEvent(new Event('change', { bubbles: true }));
     if (input.form) input.form.submit();
+  }
+
+  // ---- download from a URL ------------------------------------------------
+  let lastDownload = null;
+  let downloadSeen = false; // a finished download is applied to the page once
+
+  function urlDialog() {
+    dlg.className = 'flash-dialog browse';
+    dlg.replaceChildren();
+    dlg.append(el('h3', '', 'Flash from a URL'));
+    dlg.append(el('p', 'dim', 'The image is downloaded to this computer first, checked against its publisher\'s checksum when one is found, and can then be flashed.'));
+    const input = el('input', 'url-input');
+    input.type = 'url';
+    input.placeholder = 'https://…/image.iso';
+    input.spellcheck = false;
+    const msg = el('p', 'flash-err');
+    const row = el('div', 'flash-actions');
+    const cancel = el('button', 'ghost', 'Cancel');
+    const go = el('button', 'flash-go', 'Download');
+    cancel.addEventListener('click', () => dlg.close());
+    const start = async () => {
+      go.disabled = true;
+      msg.textContent = '';
+      const r = await post('/api/download', { url: input.value });
+      if (r.ok) { dlg.close(); downloadSeen = false; pollDownload(); }
+      else { msg.textContent = r.error; go.disabled = false; }
+    };
+    go.addEventListener('click', start);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') start(); });
+    row.append(cancel, go);
+    dlg.append(input, msg, row);
+    dlg.showModal();
+    input.focus();
+  }
+
+  const mib = (b) => `${(b / (1 << 20)).toFixed(0)} MiB`;
+
+  function renderDownload(d) {
+    let box = document.getElementById('download-panel');
+    if (!d.present || (!d.running && (d.path || d.cancelled || dismissedDownload))) { box?.remove(); return; }
+    if (!box) {
+      box = el('section', 'flash-panel');
+      box.id = 'download-panel';
+      root.insertBefore(box, panel);
+    }
+    box.replaceChildren();
+    const head = el('div', 'flash-head');
+    head.append(el('h2', '', d.running ? `Downloading ${d.name}` : 'Download failed'));
+    const act = el('div', 'flash-actions');
+    const b = el('button', 'ghost', d.running ? 'Stop' : 'Dismiss');
+    b.addEventListener('click', () => {
+      if (d.running) post('/api/download/cancel');
+      else { dismissedDownload = true; renderDownload(d); }
+    });
+    act.append(b);
+    head.append(act);
+    const card = el('div', `flash-target ${d.running ? 'running' : 'failed'}`);
+    const track = el('div', 'flash-track');
+    const fill = el('div', 'flash-fill');
+    fill.style.width = pct(d.fraction ?? 0);
+    track.append(fill);
+    const amount = d.total ? `${pct(d.fraction ?? 0)} · ${mib(d.bytes)} of ${mib(d.total)}` : mib(d.bytes);
+    card.append(track, el('div', 'dim flash-sub', d.error || `${amount} · ${d.speed_mb_s.toFixed(1)} MB/s · ${d.message}`));
+    box.append(head, card);
+  }
+
+  let dismissedDownload = false;
+  let downloadTimer = null;
+  async function pollDownload() {
+    clearTimeout(downloadTimer);
+    let delay = 5000;
+    try {
+      const res = await fetch('/api/download', { cache: 'no-store' });
+      if (res.ok) {
+        const d = await res.json();
+        const was = lastDownload?.running;
+        lastDownload = d;
+        if (d.running) { dismissedDownload = false; downloadSeen = false; }
+        renderDownload(d);
+        if (was !== d.running) renderBar();
+        // A download that finished while this page watched becomes the image.
+        if (was && !d.running && d.path && !downloadSeen) { downloadSeen = true; chooseImage(d.path); }
+        delay = d.running ? 500 : 5000;
+      }
+    } catch (_) { /* server restarting: try again */ }
+    downloadTimer = setTimeout(pollDownload, delay);
   }
 
   // ---- confirm ------------------------------------------------------------
@@ -190,7 +279,7 @@
     const head = el('div', 'flash-head');
     const title = s.running
       ? `Flashing ${s.targets.length} drive${s.targets.length > 1 ? 's' : ''}… ${pct(s.progress)}`
-      : s.failed ? `Finished with ${s.failed} failure${s.failed > 1 ? 's' : ''}` : `All ${s.done} drive${s.done > 1 ? 's' : ''} are ready`;
+      : s.failed ? `Finished with ${s.failed} failure${s.failed > 1 ? 's' : ''}` : (s.done > 1 ? `All ${s.done} drives are ready` : 'The drive is ready');
     head.append(el('h2', '', title));
     head.append(el('span', 'dim', s.running
       ? `${s.done} done · ${s.failed} failed · ${s.speed_mb_s.toFixed(1)} MB/s · ${s.image}`
@@ -251,4 +340,5 @@
   }).observe(document.body, { childList: true, subtree: true });
   syncBoxes();
   poll();
+  if (enabled) pollDownload();
 })();

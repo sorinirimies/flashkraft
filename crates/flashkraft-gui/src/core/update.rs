@@ -98,6 +98,73 @@ pub fn update(state: &mut FlashKraft, message: Message) -> Task<Message> {
             Task::none()
         }
 
+        Message::UrlInputChanged(text) => {
+            // The field is locked while its download runs.
+            if state.download.is_none() {
+                state.url_input = text;
+            }
+            Task::none()
+        }
+
+        Message::DownloadClicked => {
+            use flashkraft_core::download;
+            if state.download.is_some() || state.is_flashing() {
+                return Task::none();
+            }
+            let url = state.url_input.trim().to_string();
+            if !download::is_url(&url) {
+                state.error_message =
+                    Some("Enter an address that starts with https:// or http://".to_string());
+                return Task::none();
+            }
+            let Some(dir) = download::downloads_dir() else {
+                state.error_message =
+                    Some("No directory to download to (set FLASHKRAFT_DOWNLOAD_DIR)".to_string());
+                return Task::none();
+            };
+            state.error_message = None;
+            state.download = Some(download::DownloadState::new(&url));
+            state.download_url = url;
+            state.download_dir = dir;
+            state.download_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            state.download_run_id += 1;
+            Task::none()
+        }
+
+        Message::CancelDownload => {
+            // The download answers with `Failed("Download cancelled")`.
+            state
+                .download_cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Task::none()
+        }
+
+        Message::DownloadUpdate(event) => {
+            use flashkraft_core::download::{CANCELLED_MSG, DownloadUpdate};
+            match event {
+                DownloadUpdate::Done(path) => {
+                    state.download = None;
+                    state.url_input.clear();
+                    // From here on it is an image like any other.
+                    return update(state, Message::ImageSelected(Some(path)));
+                }
+                DownloadUpdate::Failed(message) => {
+                    state.download = None;
+                    // A cancel is the user's own doing; the URL stays in
+                    // the field so the download can be continued.
+                    if message != CANCELLED_MSG {
+                        state.error_message = Some(message);
+                    }
+                }
+                progress => {
+                    if let Some(download) = state.download.as_mut() {
+                        download.apply(&progress);
+                    }
+                }
+            }
+            Task::none()
+        }
+
         Message::FlashClicked => {
             // Nothing is written yet: the dialog lists what will be erased
             // and only its button starts the flash.

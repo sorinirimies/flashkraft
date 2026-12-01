@@ -39,6 +39,7 @@ button.danger { background:var(--err); border-color:var(--err); color:#fff; }
 dialog.flash-dialog { background:var(--panel); color:var(--fg); border:1px solid var(--err); border-radius:14px; padding:22px; max-width:640px; width:calc(100% - 32px); }
 dialog.flash-dialog::backdrop { background:rgba(0,0,0,.6); }
 dialog.flash-dialog h3 { margin:0 0 8px; color:var(--err); }
+input.url-input { width:100%; box-sizing:border-box; margin:6px 0 2px; }
 .flash-list { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 10px 10px 28px; margin:10px 0; max-height:200px; overflow:auto; }
 .flash-actions { display:flex; gap:10px; justify-content:flex-end; }
 .flash-err { color:var(--err); min-height:1em; }
