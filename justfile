@@ -67,10 +67,13 @@ clippy:
 test-all-nu: test test-nu
     @echo "✅ All Rust and Nu tests passed!"
 
-# Line coverage (needs cargo-llvm-cov); writes target/llvm-cov/html
+# The flash pipeline on a loop device (asks through sudo; needs losetup and mkfs.vfat; no real drive is touched)
+test-loop:
+    nu scripts/ci/test_loop.nu
+
+# Line coverage with the CI floor (installs cargo-llvm-cov if missing); writes target/llvm-cov/html
 coverage:
-    cargo llvm-cov --workspace --html
-    @echo "→ target/llvm-cov/html/index.html"
+    nu scripts/ci/coverage.nu --html
 
 # Docs for the workspace, warnings are errors (what docs.rs would reject)
 doc:

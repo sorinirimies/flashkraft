@@ -97,6 +97,43 @@ jobs:
       - name: Start the desktop app on Wayland
         run: nu scripts/ci/wayland_smoke.nu --build
 
+  # Line coverage must not fall under the floor in scripts/ci/coverage.nu.
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install system packages
+        run: nu scripts/ci/apt.nu
+      - name: Coverage
+        run: nu scripts/ci/coverage.nu
+
+  # The flash pipeline against a real block device: a loop device over a temp
+  # file is formatted, mounted, flashed as root and read back. Everything a
+  # regular-file target skips runs here (exclusive open, capacity ioctl,
+  # unmount, cache drop). No real drive exists on the runner.
+  loop-device:
+    name: flash a loop device
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install system packages and mkfs.vfat
+        run: nu scripts/ci/apt.nu dosfstools
+      - name: Flash a loop device
+        run: nu scripts/ci/test_loop.nu
+
   msrv:
     name: MSRV (1.90)
     runs-on: ubuntu-latest
