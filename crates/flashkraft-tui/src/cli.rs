@@ -695,28 +695,7 @@ pub fn capacity_verdict(
     device: &str,
     report: &flashkraft_core::flash_helper::tools::CapacityReport,
 ) -> String {
-    let size = flashkraft_core::fmt_bytes;
-    if report.genuine() {
-        let how = if report.full {
-            "every byte"
-        } else {
-            "samples across the drive"
-        };
-        format!(
-            "{device}: genuine — {how} came back as written ({}). \
-             The drive is now blank: format or flash it.",
-            size(report.claimed_bytes)
-        )
-    } else {
-        format!(
-            "{device}: NOT what it claims — it reports {}, but only about {} hold data \
-             ({} of {} places tested came back wrong). Do not trust it with files.",
-            size(report.claimed_bytes),
-            size(report.usable_bytes),
-            report.bad_probes,
-            report.probes
-        )
-    }
+    flashkraft_core::drive_tools::capacity_summary(device, report)
 }
 
 #[cfg(test)]

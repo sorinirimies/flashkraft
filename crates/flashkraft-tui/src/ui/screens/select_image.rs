@@ -17,6 +17,7 @@ pub(in crate::ui) fn render_select_image(
         &[
             ("Enter", "Confirm path"),
             ("Tab", "Browse files"),
+            ("F2", "Drive tools"),
             ("Ctrl+T", "Cycle theme"),
             ("Shift+T", "Theme panel"),
             ("\u{2190}/\u{2192}", "Move cursor"),

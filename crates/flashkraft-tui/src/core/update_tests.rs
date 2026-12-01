@@ -1216,3 +1216,63 @@ fn while_downloading_only_stop_keys_do_anything() {
     assert!(app.download_cancel.load(Ordering::SeqCst));
     assert!(!app.should_quit);
 }
+
+// ── drive tools ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn f2_opens_the_drive_tools_from_the_first_two_screens() {
+    for screen in [AppScreen::SelectImage, AppScreen::SelectDrive] {
+        let mut app = App::new();
+        app.screen = screen.clone();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)
+        ));
+        assert_eq!(app.screen, AppScreen::Tools, "{screen:?}");
+    }
+    // Not in the middle of a flash, and not while an image downloads.
+    let mut app = App::new();
+    app.screen = AppScreen::Flashing;
+    handle_key(&mut app, KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    assert_eq!(app.screen, AppScreen::Flashing);
+    let mut app = App::new();
+    app.download = Some(crate::core::state::DownloadState::default());
+    handle_key(&mut app, KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    assert_eq!(app.screen, AppScreen::SelectImage);
+}
+
+#[test]
+fn letters_typed_into_a_tools_field_are_text_not_shortcuts() {
+    use crate::core::tools::ToolsStep;
+    let mut app = App::new();
+    app.screen = AppScreen::Tools;
+    app.tools.step = ToolsStep::Input;
+    let theme = app.current_theme_name().to_string();
+    for c in ['t', 'T', 'q'] {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
+    }
+    assert_eq!(app.tools.input, "tTq");
+    assert_eq!(app.current_theme_name(), theme, "the theme did not change");
+    assert!(!app.show_app_theme_panel && !app.should_quit);
+}
+
+#[test]
+fn ctrl_c_stops_a_running_tool_instead_of_quitting() {
+    use flashkraft_core::drive_tools::{ToolRequest, ToolState};
+    use std::sync::atomic::Ordering;
+    let mut app = App::new();
+    app.screen = AppScreen::Tools;
+    app.tools.run = Some(ToolState::new(&ToolRequest::Check {
+        device: "/dev/sdb".into(),
+        full: true,
+    }));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
+    assert!(!app.should_quit, "a drive is being written");
+    assert!(app.tools.cancel.load(Ordering::SeqCst));
+}

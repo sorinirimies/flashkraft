@@ -142,6 +142,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         AppScreen::Flashing => render_flashing(app, frame, area, &pal, &theme_name),
         AppScreen::Complete => render_complete(app, frame, area, &pal, &theme_name),
         AppScreen::Error => render_error(app, frame, area, &pal, &theme_name),
+        AppScreen::Tools => render_tools(app, frame, area, &pal, &theme_name),
     }
 
     // The global theme panel floats on top of any screen.
@@ -225,7 +226,7 @@ mod responsive_tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
-    const SCREENS: [AppScreen; 8] = [
+    const SCREENS: [AppScreen; 9] = [
         AppScreen::SelectImage,
         AppScreen::BrowseImage,
         AppScreen::SelectDrive,
@@ -234,6 +235,7 @@ mod responsive_tests {
         AppScreen::Flashing,
         AppScreen::Complete,
         AppScreen::Error,
+        AppScreen::Tools,
     ];
 
     const SIZES: [(u16, u16); 16] = [
@@ -555,5 +557,91 @@ mod responsive_tests {
         assert!(out.contains("300 MiB") && !out.contains('%'), "{out}");
         // No room: nothing drawn, nothing broken.
         let _ = draw(&mut app, 120, 14);
+    }
+
+    // ── drive tools ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_tools_screen_shows_each_step() {
+        use crate::core::tools::{ToolAction, ToolsStep};
+        use flashkraft_core::drive_tools::{ToolRequest, ToolState, ToolUpdate};
+        let mut app = loaded_app();
+        app.screen = AppScreen::Tools;
+
+        let drives = draw(&mut app, 120, 40);
+        assert!(
+            drives.contains("Which drive?") && drives.contains("/dev/sdb"),
+            "{drives}"
+        );
+
+        app.tools.drive = Some(app.available_drives[1].clone());
+        app.tools.step = ToolsStep::Action;
+        let actions = draw(&mut app, 120, 40);
+        assert!(
+            actions.contains("Ultra (sdb)"),
+            "the drive is in the title: {actions}"
+        );
+        for action in ToolAction::ALL {
+            assert!(actions.contains(action.label()), "{}", action.label());
+        }
+
+        app.tools.step = ToolsStep::Target;
+        assert!(draw(&mut app, 120, 40).contains("It will be erased"));
+
+        app.tools.action = Some(ToolAction::Backup);
+        app.tools.input = "/home/me/stick.img.zst".into();
+        app.tools.step = ToolsStep::Input;
+        let input = draw(&mut app, 120, 40);
+        assert!(input.contains("/home/me/stick.img.zst") && input.contains("Save the image as"));
+
+        let request = ToolRequest::Format {
+            device: "/dev/sdb".into(),
+            label: "data".into(),
+        };
+        app.tools.request = Some(request.clone());
+        app.tools.step = ToolsStep::Confirm;
+        let confirm = draw(&mut app, 120, 40);
+        assert!(
+            confirm.contains("Erase /dev/sdb") && confirm.contains("[Y]"),
+            "{confirm}"
+        );
+        app.tools.refusal = Some("it is a system drive".into());
+        let refused = draw(&mut app, 120, 40);
+        assert!(
+            refused.contains("Not possible: it is a system drive"),
+            "{refused}"
+        );
+        assert!(!refused.contains("[Y]"), "nothing to confirm");
+
+        let mut run = ToolState::new(&request);
+        run.apply(&ToolUpdate::Stage("Writing image".into()));
+        run.apply(&ToolUpdate::Progress {
+            fraction: 0.5,
+            speed_mb_s: 20.0,
+        });
+        app.tools.run = Some(run.clone());
+        app.tools.step = ToolsStep::Running;
+        let running = draw(&mut app, 120, 40);
+        assert!(
+            running.contains("Writing image") && running.contains("50%"),
+            "{running}"
+        );
+
+        run.apply(&ToolUpdate::Done("/dev/sdb is now a FAT32 drive".into()));
+        app.tools.run = Some(run.clone());
+        assert!(draw(&mut app, 120, 40).contains("now a FAT32 drive"));
+        let mut failed = ToolState::new(&request);
+        failed.apply(&ToolUpdate::Failed("Device is busy".into()));
+        app.tools.run = Some(failed);
+        let out = draw(&mut app, 120, 40);
+        assert!(
+            out.contains("Not done") && out.contains("Device is busy"),
+            "{out}"
+        );
+
+        // No drives at all.
+        let mut empty = App::new();
+        empty.screen = AppScreen::Tools;
+        assert!(draw(&mut empty, 120, 40).contains("No removable drives found"));
     }
 }

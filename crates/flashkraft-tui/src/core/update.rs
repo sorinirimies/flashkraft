@@ -28,6 +28,20 @@ macro_rules! try_or_error_screen {
     };
 }
 
+/// `true` while a text field has the keyboard: letters belong to the text,
+/// not to shortcuts.
+fn typing(app: &App) -> bool {
+    (app.screen == AppScreen::SelectImage && app.input_mode == InputMode::Editing)
+        || (app.screen == AppScreen::Tools
+            && app.tools.step == crate::core::tools::ToolsStep::Input)
+}
+
+/// The tools screen's text field: every letter, capitals too, is text.
+/// (On the first screen Shift+T stays the theme panel, as its footer says.)
+fn typing_in_tools(app: &App) -> bool {
+    app.screen == AppScreen::Tools && app.tools.step == crate::core::tools::ToolsStep::Input
+}
+
 /// Process a single key event and mutate `app` accordingly.
 ///
 /// Returns `true` if the event was consumed (no further handling needed).
@@ -38,6 +52,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if app.screen == AppScreen::Flashing {
                 app.cancel_flash();
+            } else if app.tools.is_busy() {
+                // Never walk away from a drive that is being written.
+                return app.tools_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             } else {
                 app.should_quit = true;
             }
@@ -54,7 +71,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         // T (uppercase / Shift+T) toggles the global theme panel on every screen.
-        KeyCode::Char('T') if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+        KeyCode::Char('T')
+            if !typing_in_tools(app)
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+        {
             if app.show_app_theme_panel {
                 app.close_app_theme_panel();
             } else {
@@ -66,9 +86,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         // actively typing in the image-path text field (SelectImage +
         // Editing mode) — there 't' should be inserted as a character instead.
         KeyCode::Char('t') if key.modifiers.is_empty() => {
-            let in_text_edit =
-                app.screen == AppScreen::SelectImage && app.input_mode == InputMode::Editing;
-            if !in_text_edit {
+            if !typing(app) {
                 app.next_explorer_theme();
                 return true;
             }
@@ -82,6 +100,16 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         _ => {}
+    }
+
+    // F2 opens the drive tools from the two screens where no flash is under
+    // way. (A function key: it works while the path is being typed, too.)
+    if key.code == KeyCode::F(2)
+        && matches!(app.screen, AppScreen::SelectImage | AppScreen::SelectDrive)
+        && app.download.is_none()
+    {
+        app.open_tools();
+        return true;
     }
 
     // ── Global theme panel navigation (intercept before screen dispatch) ─────
@@ -117,6 +145,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         AppScreen::Flashing => handle_flashing(app, key),
         AppScreen::Complete => handle_complete(app, key),
         AppScreen::Error => handle_error(app, key),
+        AppScreen::Tools => app.tools_key(key),
     }
 }
 

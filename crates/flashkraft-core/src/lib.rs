@@ -33,6 +33,7 @@ pub mod commands;
 pub mod domain;
 #[cfg(feature = "download")]
 pub mod download;
+pub mod drive_tools;
 pub mod flash_helper;
 pub mod flash_worker;
 pub mod image_source;

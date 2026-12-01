@@ -77,6 +77,8 @@ pub struct App {
     /// Flashing screen stays until it does: "cancelled" is only shown once
     /// no drive is being written any more.
     pub cancelling: bool,
+    /// The "Drive tools" screen.
+    pub tools: super::tools::ToolsState,
     /// A download in progress (the image was given as a URL).
     pub download: Option<DownloadState>,
     /// Updates of the running download.
@@ -256,6 +258,7 @@ impl App {
             flash_progress: 0.0,
             flash_write: 0.0,
             cancelling: false,
+            tools: super::tools::ToolsState::default(),
             download: None,
             download_rx: None,
             download_cancel: Arc::new(AtomicBool::new(false)),

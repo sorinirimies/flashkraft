@@ -54,6 +54,8 @@ pub enum AppScreen {
     Complete,
     /// Error screen — displayed whenever a fatal error occurs.
     Error,
+    /// Drive tools — back up, clone, format, check capacity.
+    Tools,
 }
 
 // ---------------------------------------------------------------------------

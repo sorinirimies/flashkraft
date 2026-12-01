@@ -20,5 +20,6 @@ pub mod flash_runner;
 pub mod message;
 pub mod state;
 pub mod storage;
+pub mod tools;
 pub mod update;
 pub mod update_check;
