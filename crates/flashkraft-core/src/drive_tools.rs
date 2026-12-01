@@ -419,34 +419,28 @@ fn run_clone(
     cancel: &Arc<AtomicBool>,
     tx: &mpsc::Sender<ToolUpdate>,
 ) -> Result<String, String> {
-    let (mut write, mut verify) = (0.0f32, 0.0f32);
     let updates = crate::spawn_flash_worker(Path::new(source), Path::new(target), cancel.clone());
     for update in updates {
         let forwarded = match update {
             FlashUpdate::Stage(stage) => ToolUpdate::Stage(stage.to_string()),
             FlashUpdate::Message(message) => ToolUpdate::Message(message),
+            // Writing is the first half of the bar, reading back the second.
             FlashUpdate::Progress {
                 progress,
                 speed_mb_s,
                 ..
-            } => {
-                write = progress;
-                ToolUpdate::Progress {
-                    fraction: crate::flash_helper::overall_progress(write, verify),
-                    speed_mb_s,
-                }
-            }
+            } => ToolUpdate::Progress {
+                fraction: crate::flash_helper::overall_progress(progress, 0.0),
+                speed_mb_s,
+            },
             FlashUpdate::VerifyProgress {
                 overall,
                 speed_mb_s,
                 ..
-            } => {
-                (write, verify) = (1.0, overall);
-                ToolUpdate::Progress {
-                    fraction: crate::flash_helper::overall_progress(write, verify),
-                    speed_mb_s,
-                }
-            }
+            } => ToolUpdate::Progress {
+                fraction: crate::flash_helper::overall_progress(1.0, overall),
+                speed_mb_s,
+            },
             FlashUpdate::Completed => {
                 return Ok(format!("{target} now holds a verified copy of {source}."));
             }

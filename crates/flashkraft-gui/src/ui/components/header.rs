@@ -53,6 +53,7 @@ pub fn view_header(state: &FlashKraft, m: crate::ui::layout::Metrics) -> Element
         );
     }
 
+    let tools_btn = icon_button(bootstrap::tools(), "Drive tools", Message::ToggleTools);
     let settings_btn = icon_button(bootstrap::gear(), "Settings", Message::ToggleSettings);
     let about_btn = icon_button(bootstrap::info_circle(), "About", Message::ToggleAbout);
     let themes = theme_selector::theme_selector(&state.theme, m.stacked);
@@ -62,6 +63,7 @@ pub fn view_header(state: &FlashKraft, m: crate::ui::layout::Metrics) -> Element
             row![
                 brand,
                 Space::new().width(Length::Fill),
+                tools_btn,
                 settings_btn,
                 about_btn
             ]
@@ -76,6 +78,7 @@ pub fn view_header(state: &FlashKraft, m: crate::ui::layout::Metrics) -> Element
     row![
         brand,
         Space::new().width(Length::Fill),
+        tools_btn,
         settings_btn,
         about_btn,
         themes,

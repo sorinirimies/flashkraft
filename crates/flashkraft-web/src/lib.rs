@@ -38,5 +38,6 @@ pub mod pages;
 pub mod params;
 pub mod style;
 pub mod theme;
+pub mod tool;
 
 pub use app::{ServerOptions, router, serve};

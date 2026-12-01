@@ -27,6 +27,9 @@ Flashing is accepted only when the server is bound to loopback, the `Host` heade
 | `GET /api/flash` | current flash job and per-drive progress |
 | `POST /api/flash` | start `{image, devices[], confirm}` (needs token) |
 | `POST /api/flash/cancel` | stop (needs token); the job ends once no drive is written any more |
+| `GET /api/tool` | the drive tool, if any |
+| `POST /api/tool` | run a tool: `{"request": …, "confirm": <drive that is erased>}` (needs token) |
+| `POST /api/tool/cancel` | stop it (needs token) |
 | `GET /api/download` | the image download, if any |
 | `POST /api/download` | download an image from `{"url": …}` (needs token) |
 | `POST /api/download/cancel` | stop it (needs token) |

@@ -2,6 +2,8 @@
 use flashkraft_gui::core::{message::Message, state::FlashKraft};
 use flashkraft_core::domain::DriveInfo;
 use flashkraft_core::download::DownloadUpdate;
+use flashkraft_core::drive_tools::ToolUpdate;
+use flashkraft_gui::core::tools::ToolKind;
 use flashkraft_core::{FlashStage, MultiSummary, MultiUpdate};
 use libfuzzer_sys::fuzz_target;
 
@@ -21,7 +23,7 @@ fn summary(n: u8) -> MultiSummary {
 
 fn msg(b: [u8; 2]) -> Message {
     let n = b[1];
-    match b[0] % 31 {
+    match b[0] % 40 {
         0 => Message::SelectImageClicked,
         1 => Message::RefreshDrivesClicked,
         2 => Message::UsbHotplugDetected,
@@ -60,6 +62,25 @@ fn msg(b: [u8; 2]) -> Message {
             bytes: u64::from(n),
             total: (n % 2 == 0).then_some(u64::from(n / 2)),
             speed_mb_s: f32::NAN,
+        }),
+        30 => Message::ToggleTools,
+        31 => Message::ToolsDrive(format!("/dev/sd{}", (b'a' + n % 4) as char)),
+        32 => Message::ToolsKind(ToolKind::ALL[usize::from(n) % ToolKind::ALL.len()]),
+        33 => Message::ToolsTarget(format!("/dev/sd{}", (b'a' + n % 4) as char)),
+        34 => Message::ToolsLabel(format!("l{n}")),
+        35 => Message::ToolsReview,
+        36 => Message::ToolsBack,
+        37 => Message::ToolsStop,
+        // (ToolsRun is left out: it would start a real tool. A backup file
+        // name is left empty for the same reason.)
+        38 => Message::ToolsUpdate(match n % 4 {
+            0 => ToolUpdate::Done(format!("d{n}")),
+            1 => ToolUpdate::Failed(format!("f{n}")),
+            2 => ToolUpdate::Stage(format!("s{n}")),
+            _ => ToolUpdate::Progress {
+                fraction: f32::from(n) / 100.0 - 1.0,
+                speed_mb_s: f32::NAN,
+            },
         }),
         29 => Message::DownloadUpdate(match n % 3 {
             0 => DownloadUpdate::Failed(format!("f{n}")),

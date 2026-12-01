@@ -46,6 +46,28 @@ pub enum Message {
     /// User clicked to close the device selection view
     CloseDeviceSelection,
 
+    /// Open or close the "Drive tools" panel
+    ToggleTools,
+    /// A drive was chosen in the tools panel (its device path)
+    ToolsDrive(String),
+    /// A tool was chosen
+    ToolsKind(crate::core::tools::ToolKind),
+    /// The drive to clone onto was chosen
+    ToolsTarget(String),
+    /// The backup's image file changed
+    ToolsDest(String),
+    /// The format's volume label changed
+    ToolsLabel(String),
+    /// Check the form and put the request up for review
+    ToolsReview,
+    /// Back to the form (from the review or a finished tool)
+    ToolsBack,
+    /// Run the reviewed request
+    ToolsRun,
+    /// Stop the running tool
+    ToolsStop,
+    /// Progress, a log line or the verdict of the running tool
+    ToolsUpdate(flashkraft_core::drive_tools::ToolUpdate),
     /// The text in the "image URL" field changed
     UrlInputChanged(String),
     /// User asked to download the URL in the field

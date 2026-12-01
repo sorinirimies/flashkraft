@@ -55,6 +55,9 @@ verified (the process aborts if it fails).
   - runs its own drive detection and flashes only drives that pass
     `validate_targets`. `/etc/shadow`, `/dev/sda` or any other path that is
     not a detected removable drive is refused.
+- The helper's second mode (`--drive-tool-helper`, for backup, clone, format
+  and capacity check) follows the same three rules; a backup's image file
+  must be given with its full path and is written as the calling user.
 - **Starting a front-end from a root shell is refused.**
 
 #### About setuid installs

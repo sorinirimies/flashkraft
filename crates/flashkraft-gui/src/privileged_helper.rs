@@ -52,6 +52,7 @@
 //! cancels too.
 
 use flashkraft_core::domain::{ImageInfo, validate_targets};
+use flashkraft_core::drive_tools::{self, ToolRequest, ToolUpdate};
 use flashkraft_core::multi_flash::{DEFAULT_MAX_PARALLEL, MultiSummary, MultiUpdate};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 pub const HELPER_FLAG: &str = "--flash-write-helper";
+
+/// The flag of the second helper mode: one drive tool (backup, clone,
+/// format, capacity check), given as the JSON of a
+/// [`flashkraft_core::drive_tools::ToolRequest`].
+pub const TOOL_FLAG: &str = "--drive-tool-helper";
 
 /// The line the GUI writes to the helper's stdin to stop the flash.
 const CANCEL_LINE: &str = "cancel";
@@ -100,6 +106,19 @@ pub fn parse_args(args: &[String]) -> Option<Result<HelperRequest, String>> {
 /// This never touches iced, D-Bus, or any UI subsystem.
 pub fn run_if_invoked() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(request) = parse_tool_args(&args) {
+        return Some(match request {
+            Ok(request) => {
+                let stdout = std::io::stdout();
+                let control = std::io::BufReader::new(std::io::stdin());
+                run_tool(&request, control, &mut stdout.lock())
+            }
+            Err(usage) => {
+                eprintln!("{usage}");
+                EXIT_REFUSED
+            }
+        });
+    }
     let request = match parse_args(&args)? {
         Ok(request) => request,
         Err(usage) => {
@@ -178,9 +197,74 @@ pub fn run(
     i32::from(!all_ok)
 }
 
+// ── tool mode ────────────────────────────────────────────────────────────────
+
+/// Find `--drive-tool-helper <json>` in `args`.
+pub fn parse_tool_args(args: &[String]) -> Option<Result<ToolRequest, String>> {
+    let flag = args.iter().position(|a| a == TOOL_FLAG)?;
+    Some(match args.get(flag + 1) {
+        Some(json) => {
+            serde_json::from_str(json).map_err(|e| format!("{TOOL_FLAG}: not a tool request: {e}"))
+        }
+        None => Err(format!("{TOOL_FLAG} requires a tool request")),
+    })
+}
+
+/// Check a tool request against this process's own view of the system.
+pub fn authorize_tool(
+    request: &ToolRequest,
+    drives: &[flashkraft_core::DriveInfo],
+) -> Result<(), String> {
+    // The helper's working directory is not the user's: a relative file
+    // name would land somewhere unexpected.
+    if let ToolRequest::Backup { dest, .. } = request
+        && !dest.is_absolute()
+    {
+        return Err(format!(
+            "The image file must be given with its full path: {}",
+            dest.display()
+        ));
+    }
+    drive_tools::authorize(request, drives)
+}
+
+/// Run one tool request: refuse or run, reporting [`ToolUpdate`]s on `out`.
+/// Returns the process exit code — `0` only when the tool finished.
+///
+/// The same rules as for a flash: started by root only, dropped to the
+/// calling user (so a backup is written as that user and cannot overwrite
+/// what the user could not), drives from the helper's own detection.
+pub fn run_tool(
+    request: &ToolRequest,
+    control: impl BufRead + Send + 'static,
+    out: &mut impl Write,
+) -> i32 {
+    let refuse = |out: &mut dyn Write, reason: String| {
+        emit(out, &ToolUpdate::Failed(reason.clone()));
+        eprintln!("{reason}");
+        EXIT_REFUSED
+    };
+    if let Err(reason) = flashkraft_core::flash_helper::initialize_helper_privileges() {
+        return refuse(out, reason);
+    }
+    let drives = flashkraft_core::commands::load_drives_sync();
+    if let Err(reason) = authorize_tool(request, &drives) {
+        return refuse(out, reason);
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    watch_control(control, cancel.clone());
+    let mut done = false;
+    for update in drive_tools::spawn_tool(request.clone(), cancel) {
+        done = matches!(update, ToolUpdate::Done(_));
+        emit(out, &update);
+    }
+    i32::from(!done)
+}
+
 /// Write one update as a JSON line. A reader that went away is not an error
-/// worth acting on: the flash is stopped through `control`, not through this.
-fn emit(out: &mut (impl Write + ?Sized), update: &MultiUpdate) {
+/// worth acting on: the work is stopped through `control`, not through this.
+fn emit<T: serde::Serialize>(out: &mut (impl Write + ?Sized), update: &T) {
     if let Ok(json) = serde_json::to_string(update) {
         let _ = writeln!(out, "{json}");
         let _ = out.flush();
@@ -247,12 +331,66 @@ pub fn spawn(
     spawn_command(cmd, devices, cancel)
 }
 
+/// Start the privileged helper for one drive tool and return a channel of
+/// its [`ToolUpdate`]s, ending in one `Done` or `Failed` — synthesized here
+/// if the helper dies or the password prompt is dismissed.
+pub fn spawn_tool(
+    request: &ToolRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<ToolUpdate>, String> {
+    let self_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
+    let json = serde_json::to_string(request)
+        .map_err(|e| format!("Cannot pass the request to the helper: {e}"))?;
+    let mut cmd = escalation_command()?;
+    cmd.arg(&self_exe).arg(TOOL_FLAG).arg(json);
+    spawn_tool_command(cmd, cancel)
+}
+
+/// [`spawn_tool`] for an already built command (the seam the tests use).
+fn spawn_tool_command(
+    cmd: Command,
+    cancel: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<ToolUpdate>, String> {
+    spawn_child(
+        cmd,
+        cancel,
+        |update: &ToolUpdate| matches!(update, ToolUpdate::Done(_) | ToolUpdate::Failed(_)),
+        |reason| {
+            // The helper's word for a cancel is the tools' word for it.
+            if reason == flashkraft_core::flash_worker::CANCELLED_MSG {
+                ToolUpdate::Failed(drive_tools::CANCELLED_MSG.to_string())
+            } else {
+                ToolUpdate::Failed(reason)
+            }
+        },
+    )
+}
+
 /// [`spawn`] for an already built command (the seam the tests use).
 fn spawn_command(
-    mut cmd: Command,
+    cmd: Command,
     devices: &[PathBuf],
     cancel: Arc<AtomicBool>,
 ) -> Result<mpsc::Receiver<MultiUpdate>, String> {
+    let devices = devices.to_vec();
+    spawn_child(
+        cmd,
+        cancel,
+        |update: &MultiUpdate| matches!(update, MultiUpdate::Finished(_)),
+        move |reason| MultiUpdate::Finished(MultiSummary::all_failed(&devices, &reason)),
+    )
+}
+
+/// Start a helper process and bridge its output: one JSON message per line
+/// of stdout, until the one `is_final` says is the last. If the helper ends
+/// without it, `silent` makes the last message from the reason.
+fn spawn_child<T: serde::de::DeserializeOwned + Send + 'static>(
+    mut cmd: Command,
+    cancel: Arc<AtomicBool>,
+    is_final: fn(&T) -> bool,
+    silent: impl FnOnce(String) -> T + Send + 'static,
+) -> Result<mpsc::Receiver<T>, String> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -267,20 +405,33 @@ fn spawn_command(
         return Err("Failed to connect to the privileged helper".to_string());
     };
 
-    let (tx, rx) = mpsc::channel::<MultiUpdate>();
+    let (tx, rx) = mpsc::channel::<T>();
     let finished = Arc::new(AtomicBool::new(false));
 
     spawn_cancel_forwarder(stdin, cancel.clone(), finished.clone());
     let stderr_tail = spawn_stderr_drain(stderr);
-    spawn_stdout_reader(
-        child,
-        stdout,
-        tx,
-        stderr_tail,
-        devices.to_vec(),
-        cancel,
-        finished,
-    );
+    let _ = std::thread::Builder::new()
+        .name("flashkraft-helper-stdout".into())
+        .spawn(move || {
+            let mut saw_final = false;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(update) = serde_json::from_str::<T>(&line) else {
+                    continue;
+                };
+                saw_final = is_final(&update);
+                if tx.send(update).is_err() || saw_final {
+                    break;
+                }
+            }
+            finished.store(true, Ordering::SeqCst);
+
+            let code = child.wait().ok().and_then(|status| status.code());
+            if !saw_final {
+                let stderr = stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
+                let reason = describe_silent_exit(code, cancel.load(Ordering::SeqCst), &stderr);
+                let _ = tx.send(silent(reason));
+            }
+        });
 
     Ok(rx)
 }
@@ -343,44 +494,6 @@ fn describe_silent_exit(code: Option<i32>, cancelled: bool, stderr: &str) -> Str
         }
         _ => format!("Privileged helper failed: {detail}"),
     }
-}
-
-/// Reads one [`MultiUpdate`] JSON object per line from the helper's stdout
-/// and forwards it. If the helper ends without a `Finished`, one is
-/// synthesized from its exit status and stderr.
-fn spawn_stdout_reader(
-    mut child: std::process::Child,
-    stdout: std::process::ChildStdout,
-    tx: mpsc::Sender<MultiUpdate>,
-    stderr_tail: Arc<Mutex<String>>,
-    devices: Vec<PathBuf>,
-    cancel: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("flashkraft-helper-stdout".into())
-        .spawn(move || {
-            let mut saw_finished = false;
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let Ok(update) = serde_json::from_str::<MultiUpdate>(&line) else {
-                    continue;
-                };
-                saw_finished = matches!(update, MultiUpdate::Finished(_));
-                if tx.send(update).is_err() || saw_finished {
-                    break;
-                }
-            }
-            finished.store(true, Ordering::SeqCst);
-
-            let code = child.wait().ok().and_then(|status| status.code());
-            if !saw_finished {
-                let stderr = stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
-                let reason = describe_silent_exit(code, cancel.load(Ordering::SeqCst), &stderr);
-                let _ = tx.send(MultiUpdate::Finished(MultiSummary::all_failed(
-                    &devices, &reason,
-                )));
-            }
-        });
 }
 
 fn which_exists(bin: &str) -> bool {
@@ -710,5 +823,127 @@ mod tests {
         assert!(describe_silent_exit(Some(0), false, "").contains("without reporting"));
         assert!(describe_silent_exit(None, false, "").contains("terminated"));
         assert!(describe_silent_exit(Some(1), false, " oops \n").ends_with("oops"));
+    }
+
+    // ── tool mode ────────────────────────────────────────────────────────────
+
+    fn format_request(device: &str) -> ToolRequest {
+        ToolRequest::Format {
+            device: device.into(),
+            label: "x".into(),
+        }
+    }
+
+    #[test]
+    fn a_tool_request_travels_as_json() {
+        let request = ToolRequest::Backup {
+            device: "/dev/sdb".into(),
+            dest: "/home/me/a b.img.zst".into(),
+            overwrite: false,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            parse_tool_args(&args(&["fk", TOOL_FLAG, &json])),
+            Some(Ok(request))
+        );
+        assert_eq!(parse_tool_args(&args(&["fk", "--demo"])), None);
+        for bad in [
+            args(&["fk", TOOL_FLAG]),
+            args(&["fk", TOOL_FLAG, "{not json"]),
+        ] {
+            assert!(matches!(parse_tool_args(&bad), Some(Err(_))), "{bad:?}");
+        }
+        // The two modes do not answer to each other's flag.
+        assert_eq!(parse_args(&args(&["fk", TOOL_FLAG, &json])), None);
+    }
+
+    #[test]
+    fn tools_only_work_on_detected_drives_and_absolute_files() {
+        let drives = [usb("/dev/sdx")];
+        assert_eq!(authorize_tool(&format_request("/dev/sdx"), &drives), Ok(()));
+        for device in ["/etc/shadow", "/dev/sda"] {
+            let err = authorize_tool(&format_request(device), &drives).unwrap_err();
+            assert!(err.contains("not a detected drive"), "{device}: {err}");
+        }
+        let mut system = usb("/dev/sdx");
+        system.is_system = true;
+        assert!(authorize_tool(&format_request("/dev/sdx"), &[system]).is_err());
+
+        let backup = |dest: &str| ToolRequest::Backup {
+            device: "/dev/sdx".into(),
+            dest: dest.into(),
+            overwrite: false,
+        };
+        assert_eq!(authorize_tool(&backup("/home/me/a.img"), &drives), Ok(()));
+        let err = authorize_tool(&backup("a.img"), &drives).unwrap_err();
+        assert!(err.contains("full path"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_run_by_a_normal_user_refuses_and_touches_nothing() {
+        if flashkraft_core::flash_helper::started_by_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let victim = image(dir.path(), "victim.bin", b"precious");
+        let mut out = Vec::new();
+        let code = run_tool(
+            &format_request(victim.to_str().unwrap()),
+            std::io::empty(),
+            &mut out,
+        );
+        assert_eq!(code, EXIT_REFUSED);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        let update: ToolUpdate = serde_json::from_slice(&out).unwrap();
+        assert!(matches!(update, ToolUpdate::Failed(reason) if reason.contains("started by root")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_updates_are_forwarded_until_the_verdict() {
+        let line = |update: &ToolUpdate| serde_json::to_string(update).unwrap();
+        let script = format!(
+            "echo noise; echo '{}'; echo '{}'; echo '{}'",
+            line(&ToolUpdate::Stage("Writing".into())),
+            line(&ToolUpdate::Done("made".into())),
+            line(&ToolUpdate::Stage("after the end".into())),
+        );
+        let updates: Vec<ToolUpdate> =
+            spawn_tool_command(shell(&script), Arc::new(AtomicBool::new(false)))
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            updates,
+            [
+                ToolUpdate::Stage("Writing".into()),
+                ToolUpdate::Done("made".into())
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_helper_that_dies_or_is_not_authorized_ends_with_failed() {
+        let last = |script: &str, cancelled: bool| {
+            spawn_tool_command(shell(script), Arc::new(AtomicBool::new(cancelled)))
+                .unwrap()
+                .into_iter()
+                .last()
+        };
+        assert!(matches!(
+            last("exit 126", false),
+            Some(ToolUpdate::Failed(reason)) if reason.contains("Authentication was cancelled")
+        ));
+        assert!(matches!(
+            last("echo 'no such disk' >&2; exit 4", false),
+            Some(ToolUpdate::Failed(reason)) if reason.contains("no such disk")
+        ));
+        // Killed after a cancel: the tools' own word for it.
+        assert_eq!(
+            last("exit 1", true),
+            Some(ToolUpdate::Failed(drive_tools::CANCELLED_MSG.into()))
+        );
     }
 }

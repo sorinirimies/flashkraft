@@ -11,4 +11,5 @@ pub mod header;
 pub mod progress_line;
 pub mod settings_panel;
 pub mod theme_selector;
+pub mod tools_panel;
 pub mod update_banner;

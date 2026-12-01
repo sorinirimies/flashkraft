@@ -98,6 +98,133 @@ pub fn update(state: &mut FlashKraft, message: Message) -> Task<Message> {
             Task::none()
         }
 
+        Message::ToggleTools => {
+            match &state.tools {
+                // A running tool keeps its panel: closing it would hide a
+                // drive being written.
+                Some(tools) if tools.is_busy() => Task::none(),
+                Some(_) => {
+                    state.tools = None;
+                    Task::none()
+                }
+                None if state.is_flashing() => Task::none(),
+                None => {
+                    state.tools = Some(crate::core::tools::ToolsUi::default());
+                    state.show_about = false;
+                    state.show_settings = false;
+                    // The panel works on the drives as they are now.
+                    Task::perform(commands::load_drives(), Message::DrivesRefreshed)
+                }
+            }
+        }
+
+        Message::ToolsDrive(device) => {
+            if let Some(tools) = state.tools.as_mut() {
+                if let Some(drive) = state
+                    .available_drives
+                    .iter()
+                    .find(|d| d.device_path == device)
+                    && tools.dest.is_empty()
+                {
+                    tools.dest = crate::core::tools::default_backup_path(drive, dirs_home());
+                }
+                if tools.target.as_ref() == Some(&device) {
+                    tools.target = None;
+                }
+                tools.drive = Some(device);
+                tools.refusal = None;
+            }
+            Task::none()
+        }
+
+        Message::ToolsKind(kind) => {
+            if let Some(tools) = state.tools.as_mut() {
+                tools.kind = kind;
+                tools.refusal = None;
+            }
+            Task::none()
+        }
+
+        Message::ToolsTarget(device) => {
+            if let Some(tools) = state.tools.as_mut() {
+                tools.target = Some(device);
+                tools.refusal = None;
+            }
+            Task::none()
+        }
+
+        Message::ToolsDest(text) => {
+            if let Some(tools) = state.tools.as_mut() {
+                tools.dest = text;
+            }
+            Task::none()
+        }
+
+        Message::ToolsLabel(text) => {
+            if let Some(tools) = state.tools.as_mut() {
+                tools.label = text;
+            }
+            Task::none()
+        }
+
+        Message::ToolsReview => {
+            if let Some(tools) = state.tools.as_mut()
+                && tools.run.is_none()
+            {
+                tools.review(&state.available_drives);
+            }
+            Task::none()
+        }
+
+        Message::ToolsBack => {
+            if let Some(tools) = state.tools.as_mut()
+                && !tools.is_busy()
+            {
+                tools.review = None;
+                tools.refusal = None;
+                // Leaving a finished tool: the drive may look different now.
+                if tools.run.take().is_some() {
+                    return Task::perform(commands::load_drives(), Message::DrivesRefreshed);
+                }
+            }
+            Task::none()
+        }
+
+        Message::ToolsRun => {
+            if let Some(tools) = state.tools.as_mut()
+                && tools.run.is_none()
+            {
+                tools.start(&state.available_drives);
+            }
+            Task::none()
+        }
+
+        Message::ToolsStop => {
+            if let Some(tools) = state.tools.as_mut()
+                && tools.is_busy()
+            {
+                tools
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(run) = tools.run.as_mut() {
+                    run.stage = "Stopping…".to_string();
+                }
+            }
+            Task::none()
+        }
+
+        Message::ToolsUpdate(event) => {
+            use flashkraft_core::drive_tools::ToolUpdate;
+            if let Some(tools) = state.tools.as_mut() {
+                // "Stopping…" stays until the tool has really stopped.
+                let stopping = tools.cancel.load(std::sync::atomic::Ordering::SeqCst);
+                if !(stopping && matches!(event, ToolUpdate::Stage(_))) {
+                    tools.apply(&event);
+                }
+            }
+            Task::none()
+        }
+
         Message::UrlInputChanged(text) => {
             // The field is locked while its download runs.
             if state.download.is_none() {
@@ -525,6 +652,13 @@ fn open_url(url: &str) {
     if let Err(e) = result {
         eprintln!("Failed to open {url}: {e}");
     }
+}
+
+/// The user's home directory, for the default backup file.
+fn dirs_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
 }
 
 /// The overall bar of a single-drive flash, from its write and verify parts.

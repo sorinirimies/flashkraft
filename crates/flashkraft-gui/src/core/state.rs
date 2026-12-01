@@ -143,6 +143,9 @@ pub struct FlashKraft {
     /// Whether the Settings panel is open (overlays everything else).
     pub show_settings: bool,
 
+    /// The "Drive tools" panel; `Some` while it is open.
+    pub tools: Option<crate::core::tools::ToolsUi>,
+
     /// The "image URL" field.
     pub url_input: String,
 
@@ -242,6 +245,7 @@ impl FlashKraft {
             ui_scale,
             show_about: false,
             show_settings: false,
+            tools: None,
             url_input: String::new(),
             download: None,
             download_url: String::new(),
@@ -528,6 +532,20 @@ impl FlashKraft {
             } else {
                 updates.map(crate::core::flash_runner::single_flash_message)
             });
+        }
+
+        // ── Drive tool ────────────────────────────────────────────────────────
+        if let Some(tools) = &self.tools
+            && let Some(request) = &tools.running
+        {
+            subscriptions.push(
+                crate::core::tools::tool_updates(
+                    request.clone(),
+                    tools.cancel.clone(),
+                    tools.run_id,
+                )
+                .map(Message::ToolsUpdate),
+            );
         }
 
         // ── Image download ────────────────────────────────────────────────────

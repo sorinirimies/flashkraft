@@ -85,7 +85,7 @@ A local, server-rendered page ([Topcoat](https://github.com/tokio-rs/topcoat)) i
 - Responsive on the same breakpoints as the TUI (wide ≥ 980 px, medium ≥ 700 px, narrow below)
 - All 43 themes as CSS custom properties; `?theme=Nord`, or the one saved by the TUI
 - `?image=/path/to.iso` checks the image against every drive
-- JSON API: `/api/drives`, `/api/flash`, `/api/flash/cancel`, `/api/download`, `/api/download/cancel`, `/api/browse`, `/api/history`, `/api/themes`, `/api/health` ([details](crates/flashkraft-web/README.md#api))
+- JSON API: `/api/drives`, `/api/flash`, `/api/flash/cancel`, `/api/tool`, `/api/tool/cancel`, `/api/download`, `/api/download/cancel`, `/api/browse`, `/api/history`, `/api/themes`, `/api/health` ([details](crates/flashkraft-web/README.md#api))
 - **Flash from the browser:** type an image path, pick one in the server-side file browser or give a URL to download, tick the drives, press **Flash**, confirm the dialog. Progress streams per drive; **Cancel all** stops everything
 - `--read-only` turns flashing off completely
 
@@ -150,7 +150,7 @@ Under the hood it is [`flashkraft_core::spawn_multi_flash`](crates/flashkraft-co
 - ✋ **Confirmation in every front-end** before anything is erased, naming each drive
 - 🌐 **Guarded web flashing** — loopback only, session token, server-side re-validation, explicit confirmation
 
-**Beyond flashing** ([command line](#command-line))
+**Beyond flashing** — in every front-end (TUI: `F2` · GUI: the tools button in the header · web: **Drive tools…**) and on the [command line](#command-line)
 
 - 💾 **Back a drive up** to `.img`, `.img.gz`, `.img.zst` or `.img.xz`, with its checksum
 - 👯 **Clone** one drive onto others
@@ -288,7 +288,7 @@ flashkraft-tui check /dev/sdb                        # fake-capacity test (erase
 - **Drives must be detected ones** (`list`) and pass the same checks as in the interface; a path such as `/dev/sda` or a regular file is refused.
 - **`--json`** prints one JSON object per line on stdout (progress, then the result); readable progress goes to stderr.
 - **Exit status**: `0` done · `1` failed (also: `check` found a fake drive) · `2` refused before anything was touched.
-- `check` writes and reads back samples across the drive in seconds; `--full` tests every byte. `format` is Linux only for now. `backup`, `clone`, `format` and `check` are command-line only — the interfaces do not offer them yet.
+- `check` writes and reads back samples across the drive in seconds; `--full` tests every byte. `format` is Linux only for now. The interfaces offer the same four tools; there a clone has one target.
 
 ## Keyboard (TUI)
 
@@ -300,6 +300,7 @@ flashkraft-tui check /dev/sdb                        # fake-capacity test (erase
 | Confirm | `y`/`Enter` flash · `n`/`b`/`Esc` back |
 | Flashing | `c`/`Esc` cancel (waits for the drive to be released) · `Tab` focus log |
 | Complete / error | `r` start over · `q`/`Esc` quit |
+| Drive tools (`F2` from the first two screens) | `↑↓` move · `Enter` choose · `y` run · `Esc` back, or stop a running tool |
 | Anywhere | `Ctrl+T` next theme · `Shift+T` theme panel · `Ctrl+C`/`Ctrl+Q` quit |
 
 ## Installing
@@ -396,6 +397,7 @@ flashkraft/
 │   │       ├── bmap.rs            block maps: which blocks of an image hold data
 │   │       ├── download.rs        resumable image downloads with checksum
 │   │       ├── backup.rs          drive → image file
+│   │       ├── drive_tools.rs     backup, clone, format, check as one job for every front-end
 │   │       ├── mounts.rs          the mount table, parsed once for everybody
 │   │       ├── settings.rs        settings directory, merged history, atomic writes
 │   │       ├── commands/          drive detection, hot-plug, demo mode

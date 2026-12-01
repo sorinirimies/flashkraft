@@ -1011,3 +1011,202 @@ mod download {
         );
     }
 }
+
+// ── drive tools ──────────────────────────────────────────────────────────────
+
+mod drive_tools {
+    use super::*;
+    use crate::core::tools::ToolKind;
+    use flashkraft_core::drive_tools::{CANCELLED_MSG, ToolRequest, ToolUpdate};
+    use std::sync::atomic::Ordering;
+
+    /// A state with the panel open and two sticks and a system disk listed.
+    fn open() -> FlashKraft {
+        let mut state = isolated_state();
+        let mut system = drive("Internal", "/dev/sda");
+        system.is_system = true;
+        state.available_drives = vec![
+            system,
+            drive("Ultra", "/dev/sdb"),
+            drive("Cruzer", "/dev/sdc"),
+        ];
+        let _ = update(&mut state, Message::ToggleTools);
+        state
+    }
+
+    fn tools(state: &FlashKraft) -> &crate::core::tools::ToolsUi {
+        state.tools.as_ref().expect("the panel is open")
+    }
+
+    /// Choose a drive and a tool, review and run.
+    fn run(state: &mut FlashKraft, device: &str, kind: ToolKind) {
+        let _ = update(state, Message::ToolsDrive(device.into()));
+        let _ = update(state, Message::ToolsKind(kind));
+        let _ = update(state, Message::ToolsReview);
+        let _ = update(state, Message::ToolsRun);
+    }
+
+    #[test]
+    fn the_panel_opens_and_closes_and_pushes_the_others_aside() {
+        let mut state = isolated_state();
+        state.show_settings = true;
+        let _ = update(&mut state, Message::ToggleTools);
+        assert!(state.tools.is_some() && !state.show_settings);
+        let _ = update(&mut state, Message::ToggleTools);
+        assert!(state.tools.is_none());
+
+        // Not while a flash runs.
+        state.flashing_active = true;
+        state.flash_progress = Some(0.1);
+        let _ = update(&mut state, Message::ToggleTools);
+        assert!(state.tools.is_none());
+    }
+
+    #[test]
+    fn choosing_a_drive_suggests_a_backup_file_and_clears_a_clashing_target() {
+        let mut state = open();
+        let _ = update(&mut state, Message::ToolsTarget("/dev/sdb".into()));
+        let _ = update(&mut state, Message::ToolsDrive("/dev/sdb".into()));
+        assert!(tools(&state).dest.ends_with("flashkraft-sdb.img.zst"));
+        assert_eq!(
+            tools(&state).target,
+            None,
+            "a drive is not cloned onto itself"
+        );
+
+        // What the user typed is kept when another drive is chosen.
+        let _ = update(&mut state, Message::ToolsDest("/data/mine.img".into()));
+        let _ = update(&mut state, Message::ToolsDrive("/dev/sdc".into()));
+        assert_eq!(tools(&state).dest, "/data/mine.img");
+    }
+
+    #[test]
+    fn a_request_is_reviewed_before_it_runs() {
+        let mut state = open();
+        let _ = update(&mut state, Message::ToolsDrive("/dev/sdb".into()));
+        let _ = update(&mut state, Message::ToolsKind(ToolKind::Format));
+        let _ = update(&mut state, Message::ToolsLabel("DATA".into()));
+
+        // Run without a review does nothing.
+        let _ = update(&mut state, Message::ToolsRun);
+        assert!(tools(&state).run.is_none());
+
+        let _ = update(&mut state, Message::ToolsReview);
+        assert_eq!(
+            tools(&state).review,
+            Some(ToolRequest::Format {
+                device: "/dev/sdb".into(),
+                label: "DATA".into()
+            })
+        );
+        // Back to the form: nothing ran, the form is as it was.
+        let _ = update(&mut state, Message::ToolsBack);
+        assert!(tools(&state).review.is_none() && tools(&state).run.is_none());
+        assert_eq!(tools(&state).label, "DATA");
+
+        let _ = update(&mut state, Message::ToolsReview);
+        let _ = update(&mut state, Message::ToolsRun);
+        assert!(tools(&state).is_busy());
+        assert_eq!(tools(&state).run_id, 1);
+    }
+
+    #[test]
+    fn what_may_not_run_is_refused_at_the_review() {
+        let mut state = open();
+        let _ = update(&mut state, Message::ToolsDrive("/dev/sda".into()));
+        let _ = update(&mut state, Message::ToolsKind(ToolKind::Check));
+        let _ = update(&mut state, Message::ToolsReview);
+        assert!(tools(&state).review.is_none());
+        assert!(
+            tools(&state)
+                .refusal
+                .as_ref()
+                .unwrap()
+                .contains("system drive")
+        );
+        let _ = update(&mut state, Message::ToolsRun);
+        assert!(tools(&state).run.is_none());
+
+        // Changing the form takes the old complaint away.
+        let _ = update(&mut state, Message::ToolsKind(ToolKind::Backup));
+        assert!(tools(&state).refusal.is_none());
+    }
+
+    #[test]
+    fn a_running_tool_keeps_its_panel_and_waits_for_its_end_after_stop() {
+        let mut state = open();
+        run(&mut state, "/dev/sdb", ToolKind::Check);
+        assert!(tools(&state).is_busy());
+
+        // Neither closing nor "back" gets rid of a tool at work.
+        let _ = update(&mut state, Message::ToggleTools);
+        let _ = update(&mut state, Message::ToolsBack);
+        assert!(state.tools.is_some() && tools(&state).is_busy());
+
+        let _ = update(&mut state, Message::ToolsStop);
+        assert!(tools(&state).cancel.load(Ordering::SeqCst));
+        assert!(tools(&state).is_busy(), "until the tool says it stopped");
+        let _ = update(
+            &mut state,
+            Message::ToolsUpdate(ToolUpdate::Stage("Syncing".into())),
+        );
+        assert_eq!(tools(&state).run.as_ref().unwrap().stage, "Stopping…");
+
+        let _ = update(
+            &mut state,
+            Message::ToolsUpdate(ToolUpdate::Failed(CANCELLED_MSG.into())),
+        );
+        assert!(!tools(&state).is_busy());
+        assert!(tools(&state).running.is_none(), "the stream ends");
+    }
+
+    #[test]
+    fn progress_and_the_verdict_are_shown_and_ok_returns_to_the_form() {
+        let mut state = open();
+        run(&mut state, "/dev/sdb", ToolKind::Check);
+        let _ = update(
+            &mut state,
+            Message::ToolsUpdate(ToolUpdate::Progress {
+                fraction: 0.5,
+                speed_mb_s: 3.0,
+            }),
+        );
+        assert_eq!(tools(&state).run.as_ref().unwrap().fraction, 0.5);
+        let _ = update(
+            &mut state,
+            Message::ToolsUpdate(ToolUpdate::Done("genuine".into())),
+        );
+        assert_eq!(
+            tools(&state).run.as_ref().unwrap().verdict,
+            Some(Ok("genuine".into()))
+        );
+
+        let _ = update(&mut state, Message::ToolsBack);
+        assert!(tools(&state).run.is_none(), "back at the form");
+        assert_eq!(
+            tools(&state).drive.as_deref(),
+            Some("/dev/sdb"),
+            "the choice stays"
+        );
+        // Now the panel can be closed.
+        let _ = update(&mut state, Message::ToggleTools);
+        assert!(state.tools.is_none());
+    }
+
+    #[test]
+    fn tool_messages_without_a_panel_do_nothing() {
+        let mut state = isolated_state();
+        for message in [
+            Message::ToolsDrive("/dev/sdb".into()),
+            Message::ToolsKind(ToolKind::Format),
+            Message::ToolsReview,
+            Message::ToolsRun,
+            Message::ToolsStop,
+            Message::ToolsBack,
+            Message::ToolsUpdate(ToolUpdate::Done("x".into())),
+        ] {
+            let _ = update(&mut state, message);
+        }
+        assert!(state.tools.is_none());
+    }
+}

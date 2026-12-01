@@ -381,3 +381,132 @@ fn an_image_is_downloaded_from_a_url_and_then_flashed() {
     // Nothing to stop any more; the route still answers.
     assert_eq!(server.post("/api/download/cancel", &token, "{}").0, 200);
 }
+
+fn tool_request(request: serde_json::Value, confirm: Option<&str>) -> String {
+    serde_json::json!({ "request": request, "confirm": confirm }).to_string()
+}
+
+fn wait_for_tool(server: &Server) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, body) = server.get("/api/tool");
+        let status: serde_json::Value = serde_json::from_str(&body).expect("tool status is JSON");
+        if status["present"] == true && status["running"] == false {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tool never finished: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The drive tools over HTTP, in demo mode (simulated; no drive is touched).
+#[test]
+fn a_drive_tool_runs_only_when_guarded_checked_and_confirmed() {
+    let server = Server::start("1", &[]);
+    let token = server.token();
+    let format = serde_json::json!({ "Format": { "device": "/dev/sdb", "label": "data" } });
+
+    let (_, body) = server.get("/api/tool");
+    assert!(body.contains("\"present\":false"), "{body}");
+
+    // No token: nothing, whatever the body says.
+    let (status, _) = http(
+        server.port,
+        "POST",
+        "/api/tool",
+        &[("content-type", "application/json")],
+        &tool_request(format.clone(), Some("/dev/sdb")),
+    );
+    assert_eq!(status, 403);
+
+    let refused = |body: String, reason: &str| {
+        let (status, text) = server.post("/api/tool", &token, &body);
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains(reason), "{text}");
+    };
+    // The drive that is erased must be named again…
+    refused(tool_request(format.clone(), None), "confirm");
+    refused(tool_request(format.clone(), Some("/dev/sdc")), "confirm");
+    // …and must be one the server itself detects and may erase.
+    let system = serde_json::json!({ "Check": { "device": "/dev/nvme0n1", "full": false } });
+    refused(tool_request(system, Some("/dev/nvme0n1")), "system drive");
+    let file = serde_json::json!({ "Format": { "device": "/etc/passwd", "label": "x" } });
+    refused(
+        tool_request(file, Some("/etc/passwd")),
+        "not a detected drive",
+    );
+    let relative = serde_json::json!({ "Backup": { "device": "/dev/sdb", "dest": "a.img", "overwrite": false } });
+    refused(tool_request(relative, None), "full path");
+    assert!(
+        server.get("/api/tool").1.contains("\"present\":false"),
+        "nothing started"
+    );
+
+    let (status, body) = server.post("/api/tool", &token, &tool_request(format, Some("/dev/sdb")));
+    assert_eq!(status, 200, "{body}");
+    let done = wait_for_tool(&server);
+    assert_eq!(done["name"], "Format");
+    assert_eq!(done["error"], serde_json::Value::Null, "{done}");
+    assert!(
+        done["summary"]
+            .as_str()
+            .unwrap()
+            .contains("no drive was touched"),
+        "{done}"
+    );
+    assert!(
+        done["description"].as_str().unwrap().contains("\"DATA\""),
+        "{done}"
+    );
+}
+
+#[test]
+fn a_tool_and_a_flash_do_not_run_at_the_same_time() {
+    let server = Server::start("100", &[]);
+    let token = server.token();
+    let dir = tempfile::tempdir().unwrap();
+    let img = image(dir.path(), "os.img", &[7u8; 4096]);
+    let check = serde_json::json!({ "Check": { "device": "/dev/sdb", "full": false } });
+
+    assert_eq!(
+        server
+            .post(
+                "/api/tool",
+                &token,
+                &tool_request(check.clone(), Some("/dev/sdb"))
+            )
+            .0,
+        200
+    );
+    // While the tool runs: no second tool, no flash.
+    let (status, body) = server.post(
+        "/api/tool",
+        &token,
+        &tool_request(check.clone(), Some("/dev/sdb")),
+    );
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = server.post("/api/flash", &token, &start_request(&img, &["/dev/sdc"], 1));
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("drive tool"), "{body}");
+
+    // Stop it; the verdict says so.
+    assert_eq!(server.post("/api/tool/cancel", &token, "{}").0, 200);
+    let stopped = wait_for_tool(&server);
+    assert_eq!(stopped["error"], "Cancelled", "{stopped}");
+
+    // And the other way round: no tool while a flash runs.
+    assert_eq!(
+        server
+            .post("/api/flash", &token, &start_request(&img, &["/dev/sdc"], 1))
+            .0,
+        200
+    );
+    let (status, body) = server.post("/api/tool", &token, &tool_request(check, Some("/dev/sdb")));
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("flash is running"), "{body}");
+    assert_eq!(server.post("/api/flash/cancel", &token, "{}").0, 200);
+    server.wait_until_finished();
+}

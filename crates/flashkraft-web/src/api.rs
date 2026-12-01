@@ -50,6 +50,12 @@ async fn flash_start(cx: &Cx, Json(req): Json<StartRequest>) -> Result<Reply> {
     if let Err(e) = guard(cx) {
         return Ok(reply(Err(e)));
     }
+    if crate::tool::manager().is_running() {
+        return Ok(reply(Err(Reject {
+            status: 409,
+            message: "a drive tool is running".into(),
+        })));
+    }
     // Re-detect everything on the server; never trust the browser's list.
     let image_path = req.image.clone();
     let checked = tokio::task::spawn_blocking(move || {
@@ -75,6 +81,47 @@ async fn flash_cancel(cx: &Cx) -> Result<Reply> {
         return Ok(reply(Err(e)));
     }
     flash::manager().cancel();
+    Ok(reply(Ok(())))
+}
+
+/// The drive tool, if any (read-only, no token needed).
+#[route(GET "/api/tool")]
+async fn tool_status() -> Result<Json<crate::tool::ToolStatus>> {
+    Ok(Json(crate::tool::manager().status()))
+}
+
+/// Run a drive tool. See [`crate::tool`] for the guards.
+#[route(POST "/api/tool")]
+async fn tool_start(cx: &Cx, Json(body): Json<crate::tool::StartRequest>) -> Result<Reply> {
+    if let Err(e) = guard(cx) {
+        return Ok(reply(Err(e)));
+    }
+    if flash::manager().is_running() {
+        return Ok(reply(Err(Reject {
+            status: 409,
+            message: "a flash is running".into(),
+        })));
+    }
+    // Re-detect on the server; never trust the browser's list.
+    let Ok(found) = tokio::task::spawn_blocking(flashkraft_core::commands::load_drives_sync).await
+    else {
+        return Ok(reply(Err(Reject {
+            status: 500,
+            message: "drive detection failed".into(),
+        })));
+    };
+    let result = crate::tool::validate(&body, &found)
+        .and_then(|()| crate::tool::manager().start(body.request));
+    Ok(reply(result))
+}
+
+/// Stop the running drive tool.
+#[route(POST "/api/tool/cancel")]
+async fn tool_cancel(cx: &Cx) -> Result<Reply> {
+    if let Err(e) = guard(cx) {
+        return Ok(reply(Err(e)));
+    }
+    crate::tool::manager().cancel();
     Ok(reply(Ok(())))
 }
 

@@ -124,6 +124,20 @@ prove that the crates agree with themselves.
   generic over `Read + Write + Seek` underneath, which is how the tests run
   them against an in-memory drive and against simulated fake drives.
 
+### The drive tools as one job (`drive_tools.rs`)
+
+Backup, clone, format and capacity check reach the front-ends as one
+thing: a `ToolRequest`, checked by `authorize` against freshly detected
+drives, run by `spawn_tool` into a stream of `ToolUpdate`s that ends in one
+`Done` or `Failed`, folded into a `ToolState` for drawing. Each front-end
+adds only its form and its confirmation. Demo mode simulates every tool.
+
+The GUI runs a tool like a flash: in its own process on a setuid install,
+else in the privileged helper (`--drive-tool-helper <json>`), which applies
+the same rules as for a flash — started by root only, dropped to the
+calling user (a backup is written as that user), drives from its own
+detection.
+
 ## Which drives exist (`commands/`)
 
 | | Source | Offered |
@@ -159,7 +173,8 @@ the pipeline checks the image itself once more.
 | Container that cannot be unpacked | refused when chosen | refused when chosen | refused when chosen and on the request |
 | Image from a URL | URL in the image field | URL field under the cards | "From URL…" dialog, `POST /api/download` |
 | Checksum file / block map next to the image | used by the pipeline | used by the pipeline | used by the pipeline |
-| Backup, clone, format, capacity check | command line only | — | — |
+| Backup, clone, format, capacity check | `F2` wizard | tools panel (header) | "Drive tools…" dialog, `POST /api/tool` |
+| …checked before they run | `drive_tools::authorize` | `drive_tools::authorize` (again in the helper) | `drive_tools::authorize` on the server + the erased drive named in `confirm` |
 | Selection kept across a refresh | same physical device only | same physical device only | re-detected per request |
 | Cancel | waits for the pipeline | waits for the pipeline | waits for the pipeline |
 | Progress | `overall_progress` | `overall_progress` | `overall_progress` |

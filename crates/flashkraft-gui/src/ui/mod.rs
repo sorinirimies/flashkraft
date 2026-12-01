@@ -77,6 +77,14 @@ pub fn view(state: &FlashKraft) -> Element<'_, Message> {
         base
     };
 
+    // The tools panel covers the main view while it is open.
+    let base: Element<'_, Message> = match &state.tools {
+        Some(tools) => {
+            iced::widget::stack![base, components::tools_panel::view_tools(state, tools)].into()
+        }
+        None => base,
+    };
+
     if state.show_about {
         iced::widget::stack![base, components::about::view_about()].into()
     } else if state.show_settings {
@@ -253,6 +261,9 @@ mod tests {
         let _ = view(&state);
         state.show_about = false;
         state.show_settings = true;
+        let _ = view(&state);
+        state.show_settings = false;
+        state.tools = Some(crate::core::tools::ToolsUi::default());
         let _ = view(&state);
     }
 

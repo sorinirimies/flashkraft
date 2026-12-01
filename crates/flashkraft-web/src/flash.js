@@ -62,10 +62,13 @@
     const fromUrl = el('button', 'ghost', '⬇ From URL…');
     fromUrl.disabled = !!lastDownload?.running;
     fromUrl.addEventListener('click', urlDialog);
-    bar.append(pick, fromUrl);
+    const toolsBtn = el('button', 'ghost', '🧰 Drive tools…');
+    toolsBtn.disabled = !!running || !!lastTool?.running;
+    toolsBtn.addEventListener('click', () => toolsDialog());
+    bar.append(pick, fromUrl, toolsBtn);
     const n = selected.size;
     const btn = el('button', 'flash-go', n ? `⚡ Flash ${n} drive${n > 1 ? 's' : ''}` : '⚡ Flash');
-    btn.disabled = !n || !imagePath() || running;
+    btn.disabled = !n || !imagePath() || running || !!lastTool?.running;
     btn.addEventListener('click', confirmDialog);
     bar.append(btn);
     bar.append(el('span', 'dim', !imagePath()
@@ -227,6 +230,191 @@
     downloadTimer = setTimeout(pollDownload, delay);
   }
 
+  // ---- drive tools --------------------------------------------------------
+  let lastTool = null;
+  let dismissedTool = false;
+
+  // The drives as the server sees them now (the page's table only has
+  // checkboxes once an image is chosen, and tools need no image).
+  let toolDrives = [];
+  async function loadDrives() {
+    try {
+      const res = await fetch('/api/drives', { cache: 'no-store' });
+      const data = await res.json();
+      toolDrives = data.drives.map((d) => ({
+        device: d.device_path,
+        name: `${d.name} (${d.size_label})`,
+        system: d.is_system,
+        readOnly: d.is_read_only,
+      }));
+    } catch (_) { toolDrives = []; }
+    return toolDrives;
+  }
+
+  const TOOLS = [
+    ['Backup', 'Back up to an image file', 'Saves the whole drive as an image file. Nothing on the drive changes.'],
+    ['Clone', 'Clone onto another drive', 'Copies this drive onto another one, which is erased.'],
+    ['Format', 'Format as an ordinary FAT stick', 'Erases the drive and gives it one FAT partition.'],
+    ['Check', 'Check for fake capacity (quick)', 'Writes and reads samples across the drive. Erases it; takes seconds.'],
+    ['CheckFull', 'Check for fake capacity (every byte)', 'Writes and reads back every byte. Erases the drive; takes long.'],
+  ];
+
+  // `keep` restores the form after "Back" from the confirmation.
+  async function toolsDialog(keep) {
+    dlg.className = 'flash-dialog browse';
+    dlg.replaceChildren(el('h3', '', 'Drive tools'), el('p', 'dim', 'Looking for drives…'));
+    if (!dlg.open) dlg.showModal();
+    const drives = await loadDrives();
+    dlg.replaceChildren();
+    dlg.append(el('h3', '', 'Drive tools'));
+    const field = (label, control) => { const l = el('label', 'tool-field'); l.append(el('span', 'dim', label), control); return l; };
+    const select = (items) => { const s = el('select'); for (const [v, t] of items) { const o = el('option', '', t); o.value = v; s.append(o); } return s; };
+    const drive = el('select');
+    const kind = select(TOOLS.map(([v, t]) => [v, t]));
+    // A drive that must not be erased is only offered for a backup.
+    const blocked = (d) => kind.value !== 'Backup' && (d.system ? 'system drive' : d.readOnly ? 'read-only' : '');
+    const fillDrives = () => {
+      const wanted = drive.value || keep?.device;
+      drive.replaceChildren();
+      for (const d of drives) {
+        const why = blocked(d);
+        const o = el('option', '', `${d.name} · ${d.device}${why ? ` — ${why}` : ''}`);
+        o.value = d.device;
+        o.disabled = !!why;
+        drive.append(o);
+      }
+      const usable = [...drive.options].filter((o) => !o.disabled);
+      drive.value = (usable.find((o) => o.value === wanted) || usable[0])?.value ?? '';
+    };
+    const hint = el('p', 'dim');
+    const dest = el('input'); dest.type = 'text'; dest.spellcheck = false; dest.placeholder = '/home/you/stick.img.zst';
+    const label = el('input'); label.type = 'text'; label.value = 'FLASHKRAFT'; label.maxLength = 11;
+    const target = el('select');
+    const extra = el('div');
+    const msg = el('p', 'flash-err');
+    if (keep) { kind.value = keep.kind; dest.value = keep.dest; label.value = keep.label; }
+    const sync = () => {
+      fillDrives();
+      hint.textContent = TOOLS.find(([v]) => v === kind.value)[2];
+      target.replaceChildren();
+      for (const d of drives) {
+        if (d.device === drive.value || d.system || d.readOnly) continue;
+        const o = el('option', '', `${d.name} · ${d.device}`);
+        o.value = d.device;
+        target.append(o);
+      }
+      if (keep?.target && [...target.options].some((o) => o.value === keep.target)) target.value = keep.target;
+      extra.replaceChildren();
+      if (kind.value === 'Backup') extra.append(field('Image file (full path; .img, .img.zst, .img.gz, .img.xz)', dest));
+      if (kind.value === 'Clone') extra.append(field('Clone onto (will be erased)', target));
+      if (kind.value === 'Format') extra.append(field('Volume label', label));
+    };
+    drive.addEventListener('change', sync);
+    kind.addEventListener('change', sync);
+    const build = () => {
+      const device = drive.value;
+      switch (kind.value) {
+        case 'Backup': return { Backup: { device, dest: dest.value.trim(), overwrite: false } };
+        case 'Clone': return { Clone: { source: device, target: target.value } };
+        case 'Format': return { Format: { device, label: label.value } };
+        default: return { Check: { device, full: kind.value === 'CheckFull' } };
+      }
+    };
+    const erased = (r) => r.Clone ? r.Clone.target : r.Format ? r.Format.device : r.Check ? r.Check.device : null;
+    const row = el('div', 'flash-actions');
+    const cancel = el('button', 'ghost', 'Cancel');
+    const go = el('button', 'flash-go', 'Continue');
+    cancel.addEventListener('click', () => dlg.close());
+    go.addEventListener('click', () => {
+      if (!drive.value) { msg.textContent = 'No drive that this tool can work on is connected.'; return; }
+      const request = build();
+      if (request.Backup && !request.Backup.dest) { msg.textContent = 'Give the image file a name.'; return; }
+      if (request.Clone && !request.Clone.target) { msg.textContent = 'No other drive is connected.'; return; }
+      confirmTool(request, erased(request), {
+        device: drive.value, kind: kind.value, dest: dest.value, label: label.value, target: target.value,
+      });
+    });
+    row.append(cancel, go);
+    dlg.append(field('Drive', drive), field('Tool', kind), hint, extra, msg, row);
+    sync();
+  }
+
+  // The last look before a tool runs: red when a drive is erased.
+  function confirmTool(request, erasedDevice, form) {
+    const name = (device) => toolDrives.find((d) => d.device === device)?.name || device;
+    dlg.className = erasedDevice ? 'flash-dialog' : 'flash-dialog browse';
+    dlg.replaceChildren();
+    dlg.append(el('h3', '', erasedDevice ? `Erase ${name(erasedDevice)}?` : 'Back up this drive?'));
+    const what = request.Backup ? `Save ${request.Backup.device} as ${request.Backup.dest}.`
+      : request.Clone ? `Copy ${request.Clone.source} onto ${request.Clone.target}. Everything on ${request.Clone.target} will be destroyed.`
+      : request.Format ? `Everything on ${request.Format.device} will be destroyed and replaced by an empty FAT partition.`
+      : `Everything on ${request.Check.device} will be destroyed by the test.`;
+    dlg.append(el('p', '', what));
+    const msg = el('p', 'flash-err');
+    const row = el('div', 'flash-actions');
+    const back = el('button', 'ghost', 'Back');
+    const go = el('button', erasedDevice ? 'danger' : 'flash-go', erasedDevice ? 'Erase and go on' : 'Back up');
+    back.addEventListener('click', () => toolsDialog(form));
+    go.addEventListener('click', async () => {
+      go.disabled = true;
+      msg.textContent = '';
+      const r = await post('/api/tool', { request, confirm: erasedDevice });
+      if (r.ok) { dlg.close(); dismissedTool = false; pollTool(); }
+      else { msg.textContent = r.error; go.disabled = false; }
+    });
+    row.append(back, go);
+    dlg.append(msg, row);
+  }
+
+  function renderTool(t) {
+    let box = document.getElementById('tool-panel');
+    if (!t.present || (!t.running && dismissedTool)) { box?.remove(); return; }
+    if (!box) {
+      box = el('section', 'flash-panel');
+      box.id = 'tool-panel';
+      root.insertBefore(box, panel);
+    }
+    box.replaceChildren();
+    const head = el('div', 'flash-head');
+    head.append(el('h2', '', t.running ? `${t.name}… ${pct(t.fraction)}` : t.error ? `${t.name}: not done` : `${t.name}: done`));
+    head.append(el('span', 'dim', t.description));
+    const act = el('div', 'flash-actions');
+    const b = el('button', 'ghost', t.running ? 'Stop' : 'Dismiss');
+    b.addEventListener('click', () => {
+      if (t.running) post('/api/tool/cancel');
+      else { dismissedTool = true; renderTool(t); }
+    });
+    act.append(b);
+    head.append(act);
+    const card = el('div', `flash-target ${t.running ? 'running' : t.error ? 'failed' : 'done'}`);
+    const track = el('div', 'flash-track');
+    const fill = el('div', 'flash-fill');
+    fill.style.width = pct(t.running ? t.fraction : 1);
+    track.append(fill);
+    const text = t.error || t.summary || `${t.stage} · ${t.speed_mb_s.toFixed(1)} MB/s${t.message ? ' · ' + t.message : ''}`;
+    card.append(track, el('div', t.running ? 'dim flash-sub' : 'flash-sub', text));
+    box.append(head, card);
+  }
+
+  let toolTimer = null;
+  async function pollTool() {
+    clearTimeout(toolTimer);
+    let delay = 5000;
+    try {
+      const res = await fetch('/api/tool', { cache: 'no-store' });
+      if (res.ok) {
+        const t = await res.json();
+        const was = lastTool?.running;
+        lastTool = t;
+        if (t.running) dismissedTool = false;
+        renderTool(t);
+        if (was !== t.running) renderBar();
+        delay = t.running ? 500 : 5000;
+      }
+    } catch (_) { /* server restarting: try again */ }
+    toolTimer = setTimeout(pollTool, delay);
+  }
+
   // ---- confirm ------------------------------------------------------------
   function confirmDialog() {
     const devices = [...selected];
@@ -340,5 +528,5 @@
   }).observe(document.body, { childList: true, subtree: true });
   syncBoxes();
   poll();
-  if (enabled) pollDownload();
+  if (enabled) { pollDownload(); pollTool(); }
 })();
