@@ -11,6 +11,12 @@ readme = "README.md"
 categories = ["command-line-utilities", "filesystem"]
 keywords = ["imager", "disk", "usb", "iso", "flash"]
 
+[features]
+default = ["download"]
+# Flash from a URL (pulls in an HTTP client and TLS). Without it the crate
+# has no C dependency at all.
+download = ["dep:reqwest"]
+
 [dependencies]
 nix           = { workspace = true }
 
@@ -32,7 +38,7 @@ lzma-rust2    = { workspace = true }
 ruzstd        = { workspace = true }
 bzip2         = { workspace = true }
 zip           = { workspace = true }
-reqwest       = { workspace = true }
+reqwest       = { workspace = true, optional = true }
 
 # ── Windows-only system APIs ──────────────────────────────────────────────────
 [target.'cfg(target_os = "windows")'.dependencies]

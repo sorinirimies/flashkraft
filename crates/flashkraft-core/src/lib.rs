@@ -30,6 +30,7 @@ pub mod backup;
 pub mod checksum;
 pub mod commands;
 pub mod domain;
+#[cfg(feature = "download")]
 pub mod download;
 pub mod flash_helper;
 pub mod flash_worker;

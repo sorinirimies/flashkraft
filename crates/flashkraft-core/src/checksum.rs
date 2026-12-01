@@ -2,7 +2,7 @@
 //!
 //! Distributions publish a SHA-256 next to each image — `SHA256SUMS`,
 //! `<image>.sha256`, … . When such a file lies next to the image (the
-//! downloader puts it there, see [`crate::download`]), the flash pipeline
+//! downloader puts it there), the flash pipeline
 //! hashes the image file and refuses to write one that does not match: a
 //! truncated or corrupted download is caught before the drive is erased.
 //!
