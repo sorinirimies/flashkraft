@@ -427,7 +427,7 @@ fn spawn_child<T: serde::de::DeserializeOwned + Send + 'static>(
 
             let code = child.wait().ok().and_then(|status| status.code());
             if !saw_final {
-                let stderr = stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
+                let stderr = stderr_tail.after_exit();
                 let reason = describe_silent_exit(code, cancel.load(Ordering::SeqCst), &stderr);
                 let _ = tx.send(silent(reason));
             }
@@ -457,23 +457,44 @@ fn spawn_cancel_forwarder(
         });
 }
 
-/// Drains the helper's stderr into a shared buffer so the pipe never fills
-/// up and blocks the child; the buffer is surfaced only if the helper ends
-/// without a verdict.
-fn spawn_stderr_drain(stderr: std::process::ChildStderr) -> Arc<Mutex<String>> {
-    let buf = Arc::new(Mutex::new(String::new()));
-    let buf_writer = buf.clone();
+/// What the helper wrote to stderr, collected on a thread of its own so the
+/// pipe never fills up and blocks the child.
+struct StderrTail {
+    text: Arc<Mutex<String>>,
+    /// Closed when the helper's stderr has been read to its end.
+    done: mpsc::Receiver<()>,
+}
+
+impl StderrTail {
+    /// Everything the helper wrote, once it has exited.
+    ///
+    /// Waits for the collecting thread to reach the end of the pipe — the
+    /// helper's last words are usually its reason for failing, and they may
+    /// still be on their way when its exit is noticed. The wait is bounded:
+    /// a process the helper left behind could keep the pipe open.
+    fn after_exit(&self) -> String {
+        let _ = self.done.recv_timeout(std::time::Duration::from_secs(2));
+        self.text.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+}
+
+fn spawn_stderr_drain(stderr: std::process::ChildStderr) -> StderrTail {
+    let text = Arc::new(Mutex::new(String::new()));
+    let writer = text.clone();
+    let (done_tx, done) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("flashkraft-helper-stderr".into())
         .spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Ok(mut b) = buf_writer.lock() {
+                if let Ok(mut b) = writer.lock() {
                     b.push_str(&line);
                     b.push('\n');
                 }
             }
+            // Dropping the sender is the signal.
+            drop(done_tx);
         });
-    buf
+    StderrTail { text, done }
 }
 
 /// Why a helper ended without reporting a result.

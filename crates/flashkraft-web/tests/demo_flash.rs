@@ -79,6 +79,20 @@ impl Server {
     /// Start `flashkraft-web --demo` on a free port. `step_ms` is the pace
     /// of the simulated flash.
     fn start(step_ms: &str, extra: &[&str]) -> Self {
+        // A port that was free a moment ago can be taken by the time the
+        // server binds it (anything on the machine may ask for one). Then the
+        // server exits at once: try again with another port.
+        let mut last = String::new();
+        for _ in 0..10 {
+            match Self::try_start(step_ms, extra) {
+                Ok(server) => return server,
+                Err(why) => last = why,
+            }
+        }
+        panic!("flashkraft-web could not be started: {last}");
+    }
+
+    fn try_start(step_ms: &str, extra: &[&str]) -> Result<Self, String> {
         let port = free_port();
         let config = tempfile::tempdir().expect("settings directory");
         let child = Command::new(env!("CARGO_BIN_EXE_flashkraft-web"))
@@ -93,6 +107,7 @@ impl Server {
             .stderr(Stdio::null())
             .spawn()
             .expect("start flashkraft-web");
+        // From here on `Drop` kills the child, whichever way this returns.
         let mut server = Self {
             child,
             port,
@@ -101,24 +116,29 @@ impl Server {
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            server.assert_alive();
-            assert!(Instant::now() < deadline, "the server did not come up");
+            server.exited()?;
+            if Instant::now() >= deadline {
+                return Err("the server did not come up".to_string());
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         // Something answers on the port — make sure it is our server, not
-        // one that happened to be there while ours failed to bind.
-        std::thread::sleep(Duration::from_millis(50));
-        server.assert_alive();
-        server
+        // one that was there already while ours failed to bind.
+        std::thread::sleep(Duration::from_millis(100));
+        server.exited()?;
+        Ok(server)
     }
 
-    fn assert_alive(&mut self) {
-        let exited = self.child.try_wait().expect("ask after the server");
-        assert!(
-            exited.is_none(),
-            "flashkraft-web exited at once ({exited:?}); is port {} taken?",
-            self.port
-        );
+    /// `Err` when the server process is gone.
+    fn exited(&mut self) -> Result<(), String> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(format!(
+                "it exited at once ({status}); port {} was probably taken",
+                self.port
+            )),
+            Err(e) => Err(format!("cannot ask after the server: {e}")),
+        }
     }
 
     fn get(&self, target: &str) -> (u16, String) {
