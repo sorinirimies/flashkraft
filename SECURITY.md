@@ -77,9 +77,30 @@ time. Bound to a network address it becomes read-only. There is **no
 authentication**: on a network address anyone who can reach the port sees
 your drive list.
 
+### An image from the network
+
+- Only `http://` and `https://` URLs are fetched; the local file name is
+  reduced to letters, digits and `. _ - +` and can never be a path.
+- The publisher's checksum is fetched from next to the image and the
+  download is deleted if it does not match. This protects against a
+  damaged or truncated download. It does **not** protect against a
+  malicious server or — over plain HTTP, which is warned about — a
+  man in the middle: the checksum comes from the same place as the image.
+  Signatures (GPG, minisign) are not checked. Use `--sha256` with a hash
+  you obtained elsewhere when that matters.
+- Checksum files and block maps are parsed with bounded sizes, and both
+  parsers are fuzzed. A block map only ever makes the pipeline write
+  *less*; its ranges are validated to lie inside the image.
+- In the web dashboard, starting a download needs the same guards as
+  flashing (loopback, `Host`, token), so another web page cannot make the
+  server fetch an address.
+
 ### A flash that looks fine and is not
 
-- Compressed images and virtual disks are recognised by content and refused.
+- Containers that cannot be unpacked (7z, virtual disks) are recognised by
+  content and refused; compressed images are unpacked, and a compressed
+  file that is cut short is a read error, not a short image.
+- An image that does not match the checksum file next to it is not flashed.
 - Written data is forced to the device during the write and at its end.
 - The read-back for verification comes from the medium: the kernel's cached
   copy of what was just written is dropped first.

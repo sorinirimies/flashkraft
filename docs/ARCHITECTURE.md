@@ -14,6 +14,11 @@ flashkraft-tui (Ratatui)   flashkraft (Iced)   flashkraft-web (Topcoat)
    flash_helper the pipeline that writes and verifies one drive
    flash_worker the pipeline as a stream with exactly one verdict
    multi_flash  N workers, one stream
+   image_source an image as a stream of bytes: raw, compressed, or a drive
+   checksum     SHA-256 files published next to an image
+   bmap         block maps (which blocks hold data)
+   download     fetch an image by URL: resumable, with its checksum
+   backup       a drive read into an image file
    mounts       the mount table
    settings     where settings live; the merged history
    theme        43 palettes
@@ -46,13 +51,13 @@ single-drive screen shows a log and statistics the batch view does not).
 
 | Step | What | Fails the flash? |
 |---|---|---|
-| check | image is a non-empty regular file and not a compressed file or virtual disk; target exists and is a whole disk | yes |
+| check | image is a non-empty regular file (or a drive, for a clone) of a kind that can be unpacked or written as it is; if a checksum file lies next to it, it matches; target exists and is a whole disk | yes |
 | unmount | every mounted partition of the target (`udisksctl`, else `umount2`; `diskutil unmountDisk`; lock + dismount on Windows) | no — a warning is logged; a partition still mounted makes the open fail as "busy" |
 | open | once, exclusively; capacity read from the device and compared with the image | yes |
-| write | 4 MiB blocks; SHA-256 of the image computed on the way; `fdatasync` every 32 MiB | yes |
+| write | 4 MiB blocks, unpacked on the fly (`image_source`); with a block map only the mapped ranges, each checked against the map; SHA-256 of what is written computed on the way; `fdatasync` every 32 MiB | yes |
 | sync | `fsync` of the device | yes |
 | reread | ask the kernel to re-read the partition table | no |
-| verify | drop cached pages, read the device back, compare SHA-256 | yes |
+| verify | drop cached pages, read back the stretches that were written, compare SHA-256 | yes |
 
 Cancellation is a shared `AtomicBool` checked before every block of the
 write and of the read-back. The pipeline answers a cancel with
@@ -83,6 +88,41 @@ It validates its arguments itself, runs `spawn_multi_flash`, and writes each
 `cancel` to its stdin (it cannot signal a process of another user); a closed
 stdin cancels too, so a GUI that dies does not leave a flash running
 unattended.
+
+### Where the bytes come from (`image_source.rs`)
+
+The pipeline writes a stream. `ImageSource::open` looks at the file's first
+bytes and returns the file itself, or a decoder over it (all pure Rust:
+`flate2`, `lzma-rust2`, `bzip2` on `libbz2-rs`, `ruzstd`, and for zip the
+entry's data read directly). Nothing is unpacked to disk.
+
+- The unpacked length is known up front for raw, zip (central directory)
+  and xz (its index, read from the end of the file). The capacity check
+  then happens before the drive is touched. For gzip, bzip2 and zstd it
+  happens while writing, and progress follows the position in the
+  compressed file (`estimated_total`).
+- zstd files may hold many frames, with skippable frames in between;
+  `ZstdFrames` starts each next decoder where the last one ended.
+- A clone is the same pipeline with `ImageSource::from_device`.
+
+`tests/real_tools.rs` packs with `gzip`, `xz`, `bzip2`, `zstd` and `zip`
+themselves and unpacks with this code — the unit tests alone would only
+prove that the crates agree with themselves.
+
+### Around the pipeline
+
+- `download` fetches to `<cache>/flashkraft/downloads/<name>.part`, resumes
+  with `Range`, and stores the publisher's checksum and block map next to
+  the image — where `checksum::find_sidecar` and `bmap::find` look. The
+  front-ends therefore need no "expected checksum" plumbing: a download is
+  followed by an ordinary flash of a file.
+- `backup` is a read loop the other way round, with the same root window
+  for opening the drive, writing `<file>.part` → `<file>` and
+  `<file>.sha256`.
+- `flash_helper::tools` holds `format_drive` (MBR + FAT via `fatfs`) and
+  `check_capacity` (pattern samples written, flushed, read back). Both are
+  generic over `Read + Write + Seek` underneath, which is how the tests run
+  them against an in-memory drive and against simulated fake drives.
 
 ## Which drives exist (`commands/`)
 
@@ -115,7 +155,11 @@ the pipeline checks the image itself once more.
 |---|---|---|---|
 | Confirmation before erasing | confirm screen | dialog | dialog + drive count checked by the server |
 | Image picker offers | `IMAGE_EXTENSIONS` | `IMAGE_EXTENSIONS` | `IMAGE_EXTENSIONS` |
-| Compressed image | refused when chosen | refused when chosen | refused when chosen and on the request |
+| Compressed image | unpacked by the pipeline | unpacked by the pipeline | unpacked by the pipeline |
+| Container that cannot be unpacked | refused when chosen | refused when chosen | refused when chosen and on the request |
+| Image from a URL | URL in the image field | URL field under the cards | "From URL…" dialog, `POST /api/download` |
+| Checksum file / block map next to the image | used by the pipeline | used by the pipeline | used by the pipeline |
+| Backup, clone, format, capacity check | command line only | — | — |
 | Selection kept across a refresh | same physical device only | same physical device only | re-detected per request |
 | Cancel | waits for the pipeline | waits for the pipeline | waits for the pipeline |
 | Progress | `overall_progress` | `overall_progress` | `overall_progress` |
@@ -127,6 +171,14 @@ the pipeline checks the image itself once more.
 Settings stay per front-end (`tui-settings.json`, `gui-settings.json`,
 `web-settings.json` in `settings::config_dir()`): the preferences differ.
 The history has one shape and is read as one list by `settings::load_history`.
+
+## The command line (`flashkraft-tui/src/cli.rs`)
+
+`flashkraft-tui <command>` parses with clap, initialises privileges only
+for commands that open a device, and runs without the async runtime. Each
+command is a function over an `Io` (stdout, stderr, and — only when stdin is
+a terminal — a reader for the typed `yes`), which is what the unit tests
+drive. `tests/cli.rs` runs the real binary in demo mode.
 
 ## State and rendering
 

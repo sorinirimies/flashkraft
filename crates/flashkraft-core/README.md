@@ -1,6 +1,8 @@
 # flashkraft-core
 
-The engine behind FlashKraft's terminal, desktop and web front-ends: removable-drive detection, the checks that decide whether a drive may be erased, and a verified raw-device flash pipeline — for one drive or several at once.
+The engine behind FlashKraft's terminal, desktop and web front-ends: removable-drive detection, the checks that decide whether a drive may be erased, and a verified raw-device flash pipeline — for one drive or several at once. Images may be compressed (`xz`, `gz`, `bz2`, `zst`, `zip`; unpacked while writing), come from a URL, carry a published checksum or a block map; drives can be backed up, cloned, formatted and checked for fake capacity.
+
+The `download` feature (on by default) brings an HTTP client with TLS; without it the crate is pure Rust.
 
 ```rust,no_run
 use std::path::{Path, PathBuf};

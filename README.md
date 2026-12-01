@@ -85,8 +85,8 @@ A local, server-rendered page ([Topcoat](https://github.com/tokio-rs/topcoat)) i
 - Responsive on the same breakpoints as the TUI (wide ≥ 980 px, medium ≥ 700 px, narrow below)
 - All 43 themes as CSS custom properties; `?theme=Nord`, or the one saved by the TUI
 - `?image=/path/to.iso` checks the image against every drive
-- JSON API: `/api/drives`, `/api/flash`, `/api/flash/cancel`, `/api/browse`, `/api/history`, `/api/themes`, `/api/health` ([details](crates/flashkraft-web/README.md#api))
-- **Flash from the browser:** type an image path or pick one in the server-side file browser, tick the drives, press **Flash**, confirm the dialog. Progress streams per drive; **Cancel all** stops everything
+- JSON API: `/api/drives`, `/api/flash`, `/api/flash/cancel`, `/api/download`, `/api/download/cancel`, `/api/browse`, `/api/history`, `/api/themes`, `/api/health` ([details](crates/flashkraft-web/README.md#api))
+- **Flash from the browser:** type an image path, pick one in the server-side file browser or give a URL to download, tick the drives, press **Flash**, confirm the dialog. Progress streams per drive; **Cancel all** stops everything
 - `--read-only` turns flashing off completely
 
 ```sh
@@ -104,7 +104,7 @@ A page that can erase disks has to be hard to abuse. Every flash must pass **all
 2. **No DNS rebinding.** The `Host` header must be `localhost` / a loopback address.
 3. **Per-session token.** A random 128-bit token (`x-flashkraft-token`) is generated at start-up and embedded only in pages the server serves, so another website cannot read it. It is compared in constant time.
 4. **No cross-site requests.** Topcoat's origin policy rejects cross-origin POSTs, and the endpoint only accepts `application/json` (browsers will not send that cross-site without a pre-flight, which is never granted).
-5. **Server-side re-validation.** Device paths from the browser are only *names*: each one is matched against a fresh drive scan and re-checked by the same function the TUI and GUI use — system drives, read-only media, too-small drives and compressed images are refused. Arbitrary paths such as `/dev/sda` or `/etc/passwd` never reach the writer.
+5. **Server-side re-validation.** Device paths from the browser are only *names*: each one is matched against a fresh drive scan and re-checked by the same function the TUI and GUI use — system drives, read-only media, too-small drives and images that cannot be written (7z, virtual disks) are refused. Arbitrary paths such as `/dev/sda` or `/etc/passwd` never reach the writer.
 6. **Explicit confirmation.** The request must state the exact number of drives being erased (the UI shows a dialog listing each one).
 7. **One job at a time**, at most 16 drives.
 
@@ -127,18 +127,42 @@ Under the hood it is [`flashkraft_core::spawn_multi_flash`](crates/flashkraft-co
 
 ## Features
 
+**Images**
+
+- 📦 **Compressed images, unpacked while writing** — `.xz`, `.gz`, `.bz2`, `.zst`, `.zip`, recognised by content, with pure-Rust decoders and no temp file
+- 🌍 **Flash from a URL** — in all three front-ends; downloads resume after a dropped connection and are checked before a drive is erased
+- 🧾 **Published checksums are honoured** — when `SHA256SUMS` or `<image>.sha256` lies next to the image (the downloader fetches it), an image that does not match is not flashed
+- 🗺️ **Block maps** — with a `.bmap` next to the image only the blocks that hold data are written, each range checked against the map
+- 🚫 **No silent bad flashes** — a container that cannot be unpacked (`.7z`, `.qcow2`, `.vhdx`, …) is refused instead of written as it is; an ISO without a partition table (typical for Windows installers) gets a warning
+
+**Writing**
+
 - ⚡ **Pure-Rust flash engine** — `std::fs`, `nix` ioctls and `sha2`; no `dd`
 - 🔒 **Verified writes** — the image is hashed (SHA-256) while it is written; the device is then read back from the medium, not from the page cache, and compared
 - 📈 **Progress that means something** — written data is forced to the device every 32 MiB, so the bar follows the drive, not the kernel's write cache
 - 🧲 **Unmounts** every partition of the target first, including ones mounted at paths with spaces
 - 🔄 **Partition-table refresh** — `BLKRRPART`, so the stick boots first time
+- 🧮 **Several drives at once**, with a verdict per drive
+
+**Safety**
+
 - 🛡️ **Safe drive selection** — system drives blocked (also when the system sits on LVM/LUKS on that disk, or swaps to it), the drive that holds the image blocked, undersized and read-only drives refused, huge drives warned
-- 🚫 **No silent bad flashes** — a compressed image (`.xz`, `.gz`, `.zip`, …) or virtual disk (`.qcow2`, `.vhdx`, …) is recognised by its content and refused instead of being written as it is; an ISO without a partition table (typical for Windows installers) gets a warning
 - ✋ **Confirmation in every front-end** before anything is erased, naming each drive
-- 🔌 **Hot-plug aware** — the drive list updates when you plug or unplug, or put a card into a reader
-- 🕓 **One history** — flashes from the TUI, GUI and web are shown together in all three
-- 🎨 **43 themes** shared by all three front-ends (`flashkraft-core`)
 - 🌐 **Guarded web flashing** — loopback only, session token, server-side re-validation, explicit confirmation
+
+**Beyond flashing** ([command line](#command-line))
+
+- 💾 **Back a drive up** to `.img`, `.img.gz`, `.img.zst` or `.img.xz`, with its checksum
+- 👯 **Clone** one drive onto others
+- 🧹 **Format** a drive as an ordinary FAT stick again
+- 🕵️ **Check for fake capacity** — find drives that claim more than they hold
+- 🤖 **Scriptable** — every command has `--json` output and meaningful exit codes
+
+**Everywhere**
+
+- 🔌 **Hot-plug aware** — the drive list updates when you plug or unplug, or put a card into a reader
+- 🕓 **One history** — flashes from the TUI, GUI, web and command line are shown together
+- 🎨 **43 themes** shared by all three front-ends (`flashkraft-core`)
 - 🧪 **Demo mode** — `FLASHKRAFT_DEMO=1` shows fake drives and *simulates* writes; it can never touch a real device and never asks for a password
 
 ## Platform support
@@ -150,14 +174,33 @@ Under the hood it is [`flashkraft_core::spawn_multi_flash`](crates/flashkraft-co
 | Drives offered | USB disks, SD cards in built-in readers | external USB disks | USB disks |
 | Getting root | asks through `sudo` / `pkexec`; or setuid install | asks through `sudo` (TUI, web); or setuid install | run as Administrator |
 | Hot-plug | ✅ | ✅ | drive letters only |
+| `format` | ✅ | ✗ | ✗ |
 
 Linux is where FlashKraft is developed and used. The macOS and Windows code paths (unmounting, capacity check, sector-aligned raw I/O, volume locking, privilege drop) follow each platform's rules, compile, and pass their unit tests in CI — but a complete flash on those systems has not been confirmed by the maintainers. Treat them as experimental and please report what you see.
 
 ## Supported images
 
-Raw disk images, written byte for byte: `.iso` (hybrid), `.img`, `.raw`, `.bin`, `.wic`.
+| | |
+|---|---|
+| Raw disk images | `.iso` (hybrid), `.img`, `.raw`, `.bin`, `.wic` |
+| Compressed, unpacked while writing | `.xz`, `.gz`, `.bz2`, `.zst` (also multi-frame), `.zip` (the largest image inside) |
+| From the network | any of the above by `https://` / `http://` URL |
+| Another drive | `flashkraft-tui clone` |
 
-Not supported — and refused with an explanation rather than written: compressed files (`gzip`, `xz`, `bzip2`, `zstd`, `zip`, `7z`) and virtual-disk containers (`qcow2`, `vhd`, `vhdx`, `vmdk`). Unpack or convert them first (`xz -d`, `qemu-img convert -O raw`).
+The kind of file is decided by its first bytes, not by its name. Unpacking is checked against `gzip`, `xz`, `bzip2`, `zstd` and `zip` themselves in the test suite.
+
+For raw images, zip and xz the unpacked size is known up front, so a drive that is too small is refused before it is touched. gzip, bzip2 and zstd do not record it reliably: there the drive list judges by the compressed size, and the flash stops if the image turns out to be larger than the drive.
+
+**Not supported** — refused with an explanation rather than written: `7z` and virtual-disk containers (`qcow2`, `vhd`, `vhdx`, `vmdk`). Convert them first (`qemu-img convert -O raw`).
+
+**Windows installation ISOs** are not prepared for USB booting: FlashKraft writes images as they are, and most Windows ISOs have no partition table. It warns and lets you go on. Making them bootable (partitioning, copying files, splitting `install.wim`) is not implemented.
+
+### Checksums and block maps
+
+Put next to the image — or let the downloader fetch them:
+
+- `SHA256SUMS`, `sha256sum.txt`, `<image>.sha256` … — the image must match before the drive is touched. The checksum is of the file as published (the compressed file, for a compressed image).
+- `<image>.bmap` (as written by `bmaptool create`; for `a.wic.xz` also `a.wic.bmap` and `a.bmap`) — only mapped blocks are written and verified; the rest of the drive is left as it is.
 
 ## How flashing works
 
@@ -165,14 +208,16 @@ Not supported — and refused with an explanation rather than written: compresse
 TUI / GUI / web                      always running as you, never as root
   └─ flash worker (flashkraft_core::flash_worker)
        └─ pipeline thread (flashkraft_core::flash_helper)
-            1. CHECK       — image exists, is not empty, is not a compressed file; target is a whole disk
+            1. CHECK       — image exists, is not empty, can be unpacked or written as it is, and
+                             matches its published checksum if there is one; target is a whole disk
             2. UNMOUNTING  — unmounts every partition of the target
             3. OPEN        — opens the target once, exclusively, and reads its exact capacity
-            4. WRITING     — copies the image in 4 MiB blocks, hashing it on the way,
-                             and forces the data to the device every 32 MiB
+            4. WRITING     — copies the image in 4 MiB blocks (unpacking it on the fly; only the
+                             mapped blocks with a block map), hashing it on the way, and forces
+                             the data to the device every 32 MiB
             5. SYNCING     — fsyncs the retained handle
             6. REREADING   — refreshes the partition table through that handle
-            7. VERIFYING   — drops the cached pages, reads the device back, compares SHA-256
+            7. VERIFYING   — drops the cached pages, reads back what was written, compares SHA-256
             8. DONE
 ```
 
@@ -218,10 +263,32 @@ Every front-end drives the pipeline through one shared worker ([`flash_worker.rs
 | Shell dependency | ✗ bash, coreutils | ✓ pure Rust |
 | Progress | `\r`-terminated, locale-dependent | ✓ typed events |
 | Write verification | ✗ none | ✓ SHA-256 read-back from the medium |
-| Compressed image by mistake | ✗ written as it is | ✓ refused |
+| Compressed image | ✗ pipe it yourself | ✓ unpacked while writing |
+| Damaged download | ✗ written | ✓ checked against the published checksum |
 | Partition-table refresh | ✗ not done | ✓ `BLKRRPART` |
 | Several drives at once | ✗ one process each | ✓ one click |
 | Error reporting | ✗ exit code | ✓ message on every failure path |
+
+## Command line
+
+`flashkraft-tui` without arguments is the interface; with a command it is a tool for scripts. The commands use the same drive detection, the same checks and the same pipeline.
+
+```sh
+flashkraft-tui list                                  # drives that can be flashed, and why others cannot
+flashkraft-tui flash debian.iso /dev/sdb             # asks before erasing
+flashkraft-tui flash https://…/image.img.xz /dev/sdb /dev/sdc --yes
+flashkraft-tui flash image.img /dev/sdb --sha256 2cf24d…  # refuse a file that differs
+flashkraft-tui clone /dev/sdb /dev/sdc               # drive → drive
+flashkraft-tui backup /dev/sdb stick.img.zst         # drive → image (+ stick.img.zst.sha256)
+flashkraft-tui format /dev/sdb --label DATA          # one FAT partition: an ordinary stick again
+flashkraft-tui check /dev/sdb                        # fake-capacity test (erases the drive)
+```
+
+- **Nothing is erased without consent**: `--yes`, or a typed `yes` when run at a terminal. Without either the command refuses.
+- **Drives must be detected ones** (`list`) and pass the same checks as in the interface; a path such as `/dev/sda` or a regular file is refused.
+- **`--json`** prints one JSON object per line on stdout (progress, then the result); readable progress goes to stderr.
+- **Exit status**: `0` done · `1` failed (also: `check` found a fake drive) · `2` refused before anything was touched.
+- `check` writes and reads back samples across the drive in seconds; `--full` tests every byte. `format` is Linux only for now. `backup`, `clone`, `format` and `check` are command-line only — the interfaces do not offer them yet.
 
 ## Keyboard (TUI)
 
@@ -282,6 +349,8 @@ just install                                # cargo install all three from this 
 
 ### Settings
 
+Downloads go to the OS cache directory (`~/.cache/flashkraft/downloads` on Linux); set `FLASHKRAFT_DOWNLOAD_DIR` to use another one. Finished downloads are kept and reused.
+
 Each front-end keeps a small JSON file (`tui-settings.json`, `gui-settings.json`, `web-settings.json`) in the OS config directory — `~/.config/flashkraft/` on Linux. Set `FLASHKRAFT_CONFIG_DIR` to use another directory. The flash history in the three files is read as one list.
 
 ### Develop
@@ -291,7 +360,7 @@ just test                 # whole workspace
 just check-all            # fmt + clippy + tests + docs + scripts
 just coverage             # line coverage (cargo-llvm-cov)
 just test-loop            # the pipeline on a loop device (asks through sudo; no real drive is touched)
-just fuzz-all             # nightly + cargo-fuzz: parsers, mount table, image detection, web request guards, helper wire format, TUI keys, GUI reducer
+just fuzz-all             # nightly + cargo-fuzz: parsers, mount table, image detection and unpacking, checksum files, block maps, web request guards, helper wire format, TUI keys, GUI reducer
 just demo-web             # web dashboard with fake drives
 FLASHKRAFT_DEMO=1 cargo run -p flashkraft-tui
 ```
@@ -318,15 +387,21 @@ flashkraft/
 ├── crates/
 │   ├── flashkraft-core/     shared logic — no UI deps
 │   │   └── src/
-│   │       ├── flash_helper/      the pipeline (mod.rs), credentials (privilege.rs), Win32 (windows.rs)
+│   │       ├── flash_helper/      the pipeline (mod.rs), credentials (privilege.rs), format and
+│   │       │                      capacity check (tools.rs), Win32 (windows.rs)
 │   │       ├── flash_worker.rs    ★ one worker for every front-end: one verdict, no polling
 │   │       ├── multi_flash.rs     ★ flash N drives at once + MultiState for UIs
+│   │       ├── image_source.rs    images as a stream: raw, xz, gz, bz2, zst, zip, or another drive
+│   │       ├── checksum.rs        published SHA-256 files next to an image
+│   │       ├── bmap.rs            block maps: which blocks of an image hold data
+│   │       ├── download.rs        resumable image downloads with checksum
+│   │       ├── backup.rs          drive → image file
 │   │       ├── mounts.rs          the mount table, parsed once for everybody
 │   │       ├── settings.rs        settings directory, merged history, atomic writes
 │   │       ├── commands/          drive detection, hot-plug, demo mode
 │   │       ├── domain/            DriveInfo, ImageInfo + ImageFormat, constraints, history
 │   │       └── theme/             the 43 themes
-│   ├── flashkraft-tui/      Ratatui app  (core/ state+update, ui/ screens+chrome)
+│   ├── flashkraft-tui/      Ratatui app  (core/ state+update, ui/ screens+chrome) and the command line (cli.rs)
 │   ├── flashkraft-gui/      Iced app     (core/ Elm architecture, ui/ screens+components, privileged_helper)
 │   └── flashkraft-web/      Topcoat app  (pages, components, data, api, style, theme)
 ├── fuzz/                    cargo-fuzz targets

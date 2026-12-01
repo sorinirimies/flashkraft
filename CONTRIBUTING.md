@@ -59,6 +59,13 @@ and never asks for a password.
   under `cfg(test)`; a test that needs a file uses a `tempfile` directory.
 - `crates/flashkraft-web/tests/` starts the real server; `demo_flash.rs`
   runs whole flashes through the HTTP API in demo mode.
+- `crates/flashkraft-core/tests/real_tools.rs` checks unpacking, backups and
+  formatting against `gzip`, `xz`, `zstd`, `fsck.vfat` … themselves; a tool
+  that is not installed is skipped.
+- `cargo clippy -p flashkraft-core --no-default-features --target
+  x86_64-pc-windows-gnu` (or `aarch64-apple-darwin`) checks the Windows and
+  macOS code from Linux — without the downloader the crate needs no C
+  toolchain.
 - Platform code that cannot run on Linux (Win32, `diskutil`) keeps its
   parsing in pure functions that are compiled for tests on every platform.
 - New parser or new input from outside the process? Add a fuzz target in
