@@ -81,6 +81,16 @@ fn backing_disk(_path: &std::path::Path) -> Option<String> {
     None
 }
 
+/// `true` when `path` lies on the disk `device_path` (any of its partitions).
+/// Always `false` where the backing disk of a path cannot be told.
+pub fn path_is_on_device(path: &std::path::Path, device_path: &str) -> bool {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let disk_name = std::path::Path::new(device_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    disk_name.is_some() && backing_disk(&resolved) == disk_name
+}
+
 /// Check if a drive is the source drive
 ///
 /// A source drive is one that contains the image file being flashed:
@@ -111,10 +121,7 @@ pub fn is_source_drive(drive: &DriveInfo, image: Option<&ImageInfo>) -> bool {
         return true;
     }
 
-    let disk_name = std::path::Path::new(&drive.device_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned());
-    disk_name.is_some() && backing_disk(&resolved) == disk_name
+    path_is_on_device(&resolved, &drive.device_path)
 }
 
 /// Check if a drive is large enough for an image

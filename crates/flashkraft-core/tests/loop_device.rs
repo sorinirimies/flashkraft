@@ -201,3 +201,70 @@ fn a_device_held_by_someone_else_is_reported_as_busy() {
     let error = error_of(&events).expect("must fail");
     assert!(error.contains("busy"), "{error}");
 }
+
+/// Clone: one drive copied onto another, device to device.
+#[test]
+#[ignore = "needs root and losetup"]
+fn a_drive_is_cloned_onto_a_larger_one() {
+    require_root();
+    let source = LoopDevice::new(8 * 1024 * 1024);
+    let target = LoopDevice::new(16 * 1024 * 1024);
+    let data = pattern(8 * 1024 * 1024);
+    std::fs::write(&source.device, &data).expect("fill the source drive");
+
+    let events = flash(Path::new(&source.device), &target.device);
+
+    assert_eq!(error_of(&events), None);
+    assert!(matches!(events.last(), Some(FlashEvent::Done)));
+    use std::io::Read;
+    let mut copied = vec![0u8; data.len()];
+    std::fs::File::open(&target.device)
+        .and_then(|mut f| f.read_exact(&mut copied))
+        .expect("read the target back");
+    assert!(copied == data, "the target does not hold the source");
+}
+
+#[test]
+#[ignore = "needs root and losetup"]
+fn cloning_onto_a_smaller_drive_is_refused_before_writing() {
+    require_root();
+    let source = LoopDevice::new(16 * 1024 * 1024);
+    let target = LoopDevice::new(8 * 1024 * 1024);
+    let events = flash(Path::new(&source.device), &target.device);
+    let error = error_of(&events).expect("must fail");
+    assert!(error.contains("too large"), "{error}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, FlashEvent::Stage(FlashStage::Writing)))
+    );
+}
+
+/// Backup: a drive read into a compressed image that unpacks to the drive.
+#[test]
+#[ignore = "needs root and losetup"]
+fn a_drive_is_backed_up_and_the_image_unpacks_to_it() {
+    require_root();
+    let disk = LoopDevice::new(8 * 1024 * 1024);
+    let data = pattern(8 * 1024 * 1024);
+    std::fs::write(&disk.device, &data).expect("fill the drive");
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("backup.img.zst");
+
+    let (tx, _rx) = mpsc::channel();
+    let done =
+        flashkraft_core::backup::backup(&disk.device, &dest, false, &AtomicBool::new(false), &tx)
+            .expect("backup");
+    assert!(matches!(
+        done,
+        flashkraft_core::backup::BackupUpdate::Done { bytes, .. } if bytes == data.len() as u64
+    ));
+
+    use std::io::Read;
+    let mut unpacked = Vec::new();
+    flashkraft_core::image_source::ImageSource::open(&dest)
+        .expect("open the backup")
+        .read_to_end(&mut unpacked)
+        .expect("unpack the backup");
+    assert!(unpacked == data);
+}

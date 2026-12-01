@@ -1728,6 +1728,7 @@ name = "flashkraft-tui"
 version = "2.5.3"
 dependencies = [
  "anyhow",
+ "clap",
  "crossterm",
  "dirs",
  "flashkraft-core",

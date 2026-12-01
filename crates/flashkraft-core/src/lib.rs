@@ -26,6 +26,7 @@
 #[macro_use]
 pub mod utils;
 
+pub mod backup;
 pub mod checksum;
 pub mod commands;
 pub mod domain;

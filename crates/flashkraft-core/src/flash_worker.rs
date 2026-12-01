@@ -57,6 +57,10 @@ pub fn preflight(image: &Path, device: &Path) -> Result<u64, String> {
     let meta = image
         .metadata()
         .map_err(|e| format!("Cannot read image file: {e}"))?;
+    // A drive as the source: a clone. Its size is read when it is opened.
+    if crate::flash_helper::is_device_path(&image.to_string_lossy()) {
+        return Ok(0);
+    }
     if !meta.is_file() {
         return Err("Image path is not a regular file".into());
     }

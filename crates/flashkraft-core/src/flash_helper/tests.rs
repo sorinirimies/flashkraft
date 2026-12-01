@@ -1659,3 +1659,80 @@ fn unmounting_something_not_mounted_is_not_an_error() {
     };
     assert_eq!(unmount_entry(&entry), Ok(()));
 }
+
+// ── a drive as the source (clone, backup) ────────────────────────────────
+
+#[test]
+fn the_same_drive_is_recognised_through_links_and_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    std::fs::write(&a, b"x").unwrap();
+    let a = a.to_str().unwrap();
+    assert!(same_device(a, a));
+    assert!(!same_device(a, "/dev/null"));
+    // macOS names one disk twice.
+    assert!(same_device("/dev/rdisk4", "/dev/disk4"));
+    assert!(!same_device("/dev/rdisk4", "/dev/disk5"));
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("by-id");
+        std::os::unix::fs::symlink(a, &link).unwrap();
+        assert!(same_device(link.to_str().unwrap(), a), "a by-id style link");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn drives_are_told_from_files() {
+    assert!(is_device_path("/dev/null"));
+    assert!(!is_device_path("/etc/hostname"));
+    assert!(!is_device_path("/nonexistent/x"));
+}
+
+#[test]
+fn a_source_opened_for_reading_reports_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let drive = dir.path().join("drive.bin");
+    std::fs::write(&drive, vec![3u8; 12_345]).unwrap();
+    let (_file, len) = open_device_for_reading(drive.to_str().unwrap()).unwrap();
+    assert_eq!(len, 12_345);
+    assert!(open_device_for_reading("/nonexistent/drive").is_err());
+}
+
+/// The clone path of the pipeline, with a file standing in for the source
+/// drive: exactly its length is copied and verified.
+#[test]
+fn a_device_source_is_copied_whole_and_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dev) = (dir.path().join("src.bin"), dir.path().join("dev.bin"));
+    let data = pattern(5 * 1024 * 1024 + 17);
+    std::fs::write(&src, &data).unwrap();
+    std::fs::File::create(&dev).unwrap();
+
+    let (file, len) = open_device_for_reading(src.to_str().unwrap()).unwrap();
+    let mut source = ImageSource::from_device(file, len);
+    assert_eq!(source.len(), Some(data.len() as u64));
+    let mut target = prepare_target(dev.to_str().unwrap(), source.len()).unwrap();
+    let (tx, _rx) = make_channel();
+    let never = AtomicBool::new(false);
+    let (hash, written) = write_image_files(&mut source, &mut target, "dev", &tx, &never).unwrap();
+    assert_eq!(written, data.len() as u64);
+    verify_target(&mut target, &hash, "dev", written, &tx, &never).unwrap();
+    assert!(std::fs::read(&dev).unwrap() == data);
+}
+
+#[cfg(unix)]
+#[test]
+fn cloning_a_drive_onto_itself_is_refused() {
+    // /dev/null is a device node; as source and target it is "the same drive".
+    let (tx, rx) = make_channel();
+    run_pipeline(
+        "/dev/null",
+        "/dev/null",
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let events = drain(&rx);
+    let error = find_error(&events).expect("must fail");
+    assert!(error.contains("same drive"), "{error}");
+}

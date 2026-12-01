@@ -11,12 +11,25 @@
 //! unsurprising behaviour, and the re-exec never disturbs a display/D-Bus
 //! session the TUI doesn't use anyway. See
 //! `flashkraft_core::flash_helper::initialize_privileges`.
+//!
+//! With a subcommand (`list`, `flash`, `clone`, `backup`) the binary is a
+//! plain command-line tool — see [`flashkraft_tui::cli`].
+
+use clap::Parser;
 
 fn main() -> anyhow::Result<()> {
+    let cli = flashkraft_tui::cli::Cli::parse();
+    let demo = flashkraft_core::commands::demo::is_demo();
+
+    // A command: do it and leave. No interface, no async runtime.
+    if let Some(command) = &cli.command {
+        flashkraft_core::flash_helper::initialize_privileges(command.needs_root(demo))
+            .map_err(anyhow::Error::msg)?;
+        std::process::exit(flashkraft_tui::cli::run_with_stdio(command));
+    }
+
     // Demo mode never opens a device, so it must not ask for a password.
-    let may_escalate = !flashkraft_core::commands::demo::is_demo();
-    flashkraft_core::flash_helper::initialize_privileges(may_escalate)
-        .map_err(anyhow::Error::msg)?;
+    flashkraft_core::flash_helper::initialize_privileges(!demo).map_err(anyhow::Error::msg)?;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

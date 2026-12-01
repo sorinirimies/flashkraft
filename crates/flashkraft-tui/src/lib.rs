@@ -24,6 +24,7 @@
 /// Also re-exports `flashkraft_core::{commands, domain, flash_helper, utils}`
 /// so that `crate::core::commands::load_drives()` etc. resolve from every
 /// submodule and from examples via `flashkraft_tui::core::*`.
+pub mod cli;
 pub mod core;
 
 /// Re-export `flashkraft_core::domain` at the crate root so that

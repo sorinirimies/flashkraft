@@ -46,7 +46,7 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 /// One message of a download. The last one is always `Done` or `Failed`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum DownloadUpdate {
     /// `bytes` of `total` (when the server says how many) are on disk.
     Progress {

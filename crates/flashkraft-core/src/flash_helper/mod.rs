@@ -330,7 +330,9 @@ fn flash_pipeline(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // ── Validate inputs ──────────────────────────────────────────────────────
-    if !Path::new(image_path).is_file() {
+    // The source is an image file — or another drive, for a clone.
+    let cloning = is_device_path(image_path);
+    if !cloning && !Path::new(image_path).is_file() {
         return Err(format!("Image file not found: {image_path}"));
     }
 
@@ -342,44 +344,24 @@ fn flash_pipeline(
     #[cfg(target_os = "linux")]
     reject_partition_node(device_path)?;
 
-    // What kind of file is it? Compressed images are unpacked while they
-    // are written; containers we cannot unpack are refused (written byte for
-    // byte they "verify" and never boot).
-    let format = ImageFormat::of_file(Path::new(image_path));
-    if let Some(error) = format.error() {
-        return Err(error);
-    }
-    if let Some(warning) = format.warning() {
-        log(tx, format!("Warning — {warning}"));
-    }
-
-    let mut source = ImageSource::open(Path::new(image_path))?;
-    if source.probe().file_len == 0 || source.is_empty() {
-        return Err("Image file is empty".to_string());
-    }
-    if let Some(kind) = source.probe().compression {
-        log(
-            tx,
-            format!(
-                "The image is {} compressed; unpacking while writing",
-                kind.name()
-            ),
-        );
-    }
-
-    // ── Published checksum, if there is one next to the image ───────────────
-    // Before the drive is touched: a damaged download must not cost a drive.
-    if crate::checksum::find_sidecar(Path::new(image_path)).is_some() {
-        send(tx, FlashEvent::Stage(FlashStage::Checking));
-        match crate::checksum::verify_image(Path::new(image_path), None, &cancel, |_, _| {})? {
-            crate::checksum::Verdict::Matches(origin) => {
-                log(
-                    tx,
-                    format!("The image matches its published checksum ({origin})"),
-                );
-            }
-            crate::checksum::Verdict::NoChecksum => {}
+    let mut source = if cloning {
+        if same_device(image_path, device_path) {
+            return Err(format!(
+                "Source and target are the same drive ({device_path})"
+            ));
         }
+        let (device, len) = open_device_for_reading(image_path)?;
+        log(tx, format!("Cloning {image_path} ({len} bytes)"));
+        ImageSource::from_device(device, len)
+    } else {
+        open_image(image_path, tx, &cancel)?
+    };
+    if source.is_empty() {
+        return Err(if cloning {
+            format!("Source drive {image_path} reports zero capacity")
+        } else {
+            "Image file is empty".to_string()
+        });
     }
 
     // ── Step 1: Unmount ──────────────────────────────────────────────────────
@@ -435,6 +417,124 @@ fn flash_pipeline(
     // ── Done ─────────────────────────────────────────────────────────────────
     send(tx, FlashEvent::Done);
     Ok(())
+}
+
+/// Open an image file as the pipeline's source: refuse what cannot be
+/// unpacked, warn about what will not boot, and check the image against a
+/// checksum published next to it — all before the drive is touched.
+fn open_image(
+    image_path: &str,
+    tx: &mpsc::Sender<FlashEvent>,
+    cancel: &AtomicBool,
+) -> Result<ImageSource, String> {
+    let path = Path::new(image_path);
+    // Containers we cannot unpack are refused: written byte for byte they
+    // "verify" and never boot.
+    let format = ImageFormat::of_file(path);
+    if let Some(error) = format.error() {
+        return Err(error);
+    }
+    if let Some(warning) = format.warning() {
+        log(tx, format!("Warning — {warning}"));
+    }
+
+    let source = ImageSource::open(path)?;
+    if source.probe().file_len == 0 {
+        return Err("Image file is empty".to_string());
+    }
+    if let Some(kind) = source.probe().compression {
+        log(
+            tx,
+            format!(
+                "The image is {} compressed; unpacking while writing",
+                kind.name()
+            ),
+        );
+    }
+
+    // A damaged download must not cost a drive.
+    if crate::checksum::find_sidecar(path).is_some() {
+        send(tx, FlashEvent::Stage(FlashStage::Checking));
+        if let crate::checksum::Verdict::Matches(origin) =
+            crate::checksum::verify_image(path, None, cancel, |_, _| {})?
+        {
+            log(
+                tx,
+                format!("The image matches its published checksum ({origin})"),
+            );
+        }
+    }
+    Ok(source)
+}
+
+/// `true` when `path` names a drive rather than a file: a device node on
+/// Unix, `\\.\PhysicalDriveN` on Windows.
+pub fn is_device_path(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        is_device_node(path)
+    }
+    #[cfg(windows)]
+    {
+        path.to_ascii_lowercase().starts_with(r"\\.\physicaldrive")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// `true` when two paths name the same drive (also through symlinks such as
+/// `/dev/disk/by-id/…`, and macOS's `rdiskN`/`diskN` pair).
+pub fn same_device(a: &str, b: &str) -> bool {
+    let resolve = |p: &str| {
+        std::fs::canonicalize(p)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string())
+            .replace("/dev/rdisk", "/dev/disk")
+            .to_ascii_lowercase()
+    };
+    resolve(a) == resolve(b)
+}
+
+/// Open a drive for reading — the source of a backup or a clone — and
+/// return it with its size in bytes.
+///
+/// Like the target of a flash, a device node is opened through root when the
+/// user may not read it; a regular file (tests) is opened as the user.
+pub fn open_device_for_reading(device_path: &str) -> Result<(std::fs::File, u64), String> {
+    let open = || std::fs::File::open(device_path);
+    let result = match open() {
+        #[cfg(unix)]
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied && is_device_node(device_path) =>
+        {
+            with_effective_root(|| Ok(open()))?
+        }
+        other => other,
+    };
+    let file = result.map_err(|error| describe_open_error(device_path, &error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect '{device_path}': {e}"))?;
+    if metadata.is_file() {
+        return Ok((file, metadata.len()));
+    }
+
+    #[cfg(target_os = "linux")]
+    let len = linux_block_capacity(&file, device_path)?;
+    #[cfg(target_os = "macos")]
+    let len = macos_disk_capacity(&file, device_path)?;
+    #[cfg(target_os = "windows")]
+    let len = windows::disk_capacity(&file)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let len = {
+        return Err(format!(
+            "Reading '{device_path}' is not supported on this platform"
+        ));
+    };
+    Ok((file, len))
 }
 
 fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<(), String> {

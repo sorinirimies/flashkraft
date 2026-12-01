@@ -304,3 +304,46 @@ fn xz_varints() {
     at = 0;
     assert_eq!(xz_varint(&[0xff; 12], &mut at), None, "too long");
 }
+
+/// zstd files may hold many frames (pzstd, `zstd -T`, our own backups) and
+/// skippable frames between them: all of it is one image.
+#[test]
+fn zstd_files_of_several_frames_unpack_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = (pattern(300_000), pattern(70_000), pattern(5));
+    let skippable = |payload: &[u8]| {
+        let mut frame = 0x184d_2a53u32.to_le_bytes().to_vec();
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    };
+    let mut packed = skippable(b"leading metadata");
+    packed.extend(zst(&a));
+    packed.extend(skippable(b""));
+    packed.extend(zst(&b));
+    packed.extend(zst(&c));
+    // The file must start with a data frame to be recognised; put one first.
+    let mut file_bytes = zst(b"");
+    file_bytes.extend(packed);
+
+    let expected: Vec<u8> = [a, b, c].concat();
+    assert!(unpack(&file(dir.path(), "multi.zst", &file_bytes)) == expected);
+}
+
+#[test]
+fn a_zstd_file_cut_between_or_inside_frames_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut two = zst(&pattern(100_000));
+    let first_len = two.len();
+    two.extend(zst(&pattern(100_000)));
+
+    for cut in [first_len + 2, first_len + 9, two.len() - 3] {
+        let mut out = Vec::new();
+        let result = ImageSource::open(&file(dir.path(), "cut.zst", &two[..cut]))
+            .unwrap()
+            .read_to_end(&mut out);
+        assert!(result.is_err(), "cut at {cut} must not look complete");
+    }
+    // Cut exactly between two frames is a valid, shorter file.
+    assert!(unpack(&file(dir.path(), "one.zst", &two[..first_len])) == pattern(100_000));
+}
