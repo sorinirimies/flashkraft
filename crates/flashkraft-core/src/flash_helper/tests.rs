@@ -318,6 +318,9 @@ fn write_after(change: impl FnOnce(&std::path::Path)) -> (Result<(String, u64), 
         &tx,
         &AtomicBool::new(false),
     );
+    // The target is held exclusively (on Windows nobody else may even read
+    // it): let go before looking at what was written.
+    drop(target);
     (result, std::fs::read(&dev).unwrap())
 }
 
@@ -1350,6 +1353,9 @@ fn write_returns_the_hash_of_the_image_and_syncs_on_the_way() {
     assert_eq!(last, Some((size as u64, size as u64)), "ends at 100 %");
 }
 
+/// (Unix: there a file that is open can be renamed away. On Windows the
+/// exclusive open itself keeps the path from being replaced.)
+#[cfg(unix)]
 #[test]
 fn verify_uses_the_retained_handle_after_the_path_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -1718,6 +1724,7 @@ fn a_device_source_is_copied_whole_and_verified() {
     let (hash, written) = write_image_files(&mut source, &mut target, "dev", &tx, &never).unwrap();
     assert_eq!(written, data.len() as u64);
     verify_target(&mut target, &hash, "dev", written, &tx, &never).unwrap();
+    drop(target);
     assert!(std::fs::read(&dev).unwrap() == data);
 }
 
