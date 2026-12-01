@@ -173,7 +173,7 @@ the pipeline checks the image itself once more.
 | Container that cannot be unpacked | refused when chosen | refused when chosen | refused when chosen and on the request |
 | Image from a URL | URL in the image field | URL field under the cards | "From URL…" dialog, `POST /api/download` |
 | Checksum file / block map next to the image | used by the pipeline | used by the pipeline | used by the pipeline |
-| Backup, clone, format, capacity check | `F2` wizard | tools panel (header) | "Drive tools…" dialog, `POST /api/tool` |
+| Backup, clone, format, capacity check | `F2` / `Ctrl+O` wizard | tools panel (header) | "Drive tools…" dialog, `POST /api/tool` |
 | …checked before they run | `drive_tools::authorize` | `drive_tools::authorize` (again in the helper) | `drive_tools::authorize` on the server + the erased drive named in `confirm` |
 | Selection kept across a refresh | same physical device only | same physical device only | re-detected per request |
 | Cancel | waits for the pipeline | waits for the pipeline | waits for the pipeline |

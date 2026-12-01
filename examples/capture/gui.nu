@@ -1,60 +1,61 @@
 #!/usr/bin/env nu
-# Screenshots of the desktop GUI (macOS only — osascript + screencapture).
+# Screenshots of the desktop GUI — on Linux, macOS and Windows alike.
 #
 #   nu examples/capture/gui.nu <out-dir> <theme> <scene> [scene ...]
 #
-# Runs target/debug/flashkraft in demo mode (fake drives, simulated writes) and
-# saves <out-dir>/gui-<scene>.png for each scene
-# (home | ready | drives | batch | flashing | complete).
+# Runs target/debug/flashkraft in demo mode (fake drives, simulated writes)
+# and saves <out-dir>/gui-<scene>.png for each scene. The picture is taken
+# by the app itself (FLASHKRAFT_SHOT, demo mode only): no window manager, no
+# screen-capture permission, no other window can get in the way.
+#
+# Scenes: home ready drives batch confirm flashing complete url tools
+#         tools-review tools-running tools-done settings
 
 use ../vhs/setup.nu demo-env
 
 const ROOT = path self ../..
 
-# Ends job `id` and its process; a job that already finished is fine.
-def stop [id: int] {
-    if $id in (job list | get id) { job kill $id }
+# Every scene the app knows (see FlashKraft::apply_demo_scene).
+export const SCENES = [home ready drives batch confirm flashing complete url tools tools-review tools-running tools-done settings]
+
+# Milliseconds to let a scene settle before the picture is taken: a flash
+# needs time to show progress, the rest only to draw.
+export def settle-ms [scene: string]: nothing -> int {
+    if $scene == "flashing" { 4500 } else { 2500 }
 }
 
-def osa [script: string]: nothing -> string {
-    do { ^osascript -e $script } | complete | get stdout | str trim
-}
-
-# "x, y, w, h" from System Events as a screencapture -R rectangle.
-export def rect [bounds: string]: nothing -> string {
-    $bounds | split row "," | each { str trim } | str join ","
+# The environment that makes the app take `scene` and write `file`.
+export def shot-env [scene: string, file: string]: nothing -> record {
+    {
+        FLASHKRAFT_SCENE: $scene
+        FLASHKRAFT_SHOT: $file
+        FLASHKRAFT_SHOT_DELAY_MS: (settle-ms $scene | into string)
+        FLASHKRAFT_DEMO_STEP_MS: "250"
+    }
 }
 
 def main [out: string, theme: string, ...scenes: string] {
-    if $nu.os-info.name != "macos" {
-        print -e "gui.nu needs macOS (screencapture)"
+    let unknown = ($scenes | where {|s| $s not-in $SCENES })
+    if ($unknown | is-not-empty) {
+        print -e $"unknown scene: ($unknown | str join ', ') — known: ($SCENES | str join ' ')"
         exit 1
     }
     mkdir $out
     demo-env $theme
-    let process = {|pid| $"tell application \"System Events\" to tell \(first process whose unix id is ($pid)\)" }
+    let app = ($ROOT | path join target debug flashkraft)
+    mut failed = []
     for scene in $scenes {
-        let job = job spawn { with-env {FLASHKRAFT_DEMO_STEP_MS: "250", FLASHKRAFT_SCENE: $scene} { ^($ROOT | path join target debug flashkraft) o+e>| ignore } }
-        sleep 4sec
-        let pid = ^pgrep -n -f ($ROOT | path join target debug flashkraft) | str trim
-        # The window must really be on top: screencapture grabs whatever is on
-        # screen in that rectangle, so a covered window would capture another app.
-        mut front = false
-        for _ in 1..6 {
-            osa $"(do $process $pid) to set frontmost to true" | ignore
-            sleep 1sec
-            if (osa $"(do $process $pid) to get frontmost") == "true" { $front = true; break }
+        let file = ($out | path expand | path join $"gui-($scene).png")
+        rm -f $file
+        # `home` is the start screen: the app is told no scene.
+        let env_vars = (shot-env $scene $file | if $scene == "home" { reject FLASHKRAFT_SCENE } else { $in })
+        let run = (with-env $env_vars { ^$app | complete })
+        if ($file | path exists) and (ls $file | get size.0) > 0b {
+            print $"wrote ($file)"
+        } else {
+            print -e $"FAILED ($scene): ($run.stderr | str trim)"
+            $failed = ($failed | append $scene)
         }
-        if not $front {
-            print -e $"skipping ($scene): could not bring the window to the front"
-            stop $job
-            continue
-        }
-        if $scene == "flashing" { sleep 3sec }
-        sleep 1sec
-        let r = rect (osa $"(do $process $pid) to get {position, size} of window 1")
-        ^screencapture -x -R $r $"($out)/gui-($scene).png"
-        stop $job
-        print $"wrote ($out)/gui-($scene).png"
     }
+    if ($failed | is-not-empty) { exit 1 }
 }

@@ -26,6 +26,12 @@ pipeline against a block device, use a loop device:
 just test-loop     # asks through sudo; needs losetup and mkfs.vfat
 ```
 
+The pictures in the README (`docs/media/`) are generated, in demo mode, by
+`just media`: VHS tapes for the terminal UI and the command line, the app
+itself for the GUI (`FLASHKRAFT_SHOT`, any OS), a headless Chromium for the
+web dashboard. A change that alters a screen should regenerate the ones it
+touches — see "Regenerating the screenshots" in the README.
+
 To look at a front-end without any hardware:
 
 ```sh

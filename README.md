@@ -43,7 +43,17 @@ Keyboard-driven, built-in file explorer, live theme preview, and a per-drive pro
 |---|---|---|
 | ![](docs/media/tui-select-image.png) | ![](docs/media/tui-select-drive.png) | ![](docs/media/tui-flashing.png) |
 
+Earlier flashes — from any of the three front-ends — are listed under the path field, and a URL can be typed instead of a path.
+
 ![Theme cycling](docs/media/tui-themes.gif)
+
+**Drive tools** (`F2` or `Ctrl+O`): back a drive up, clone it, format it as an ordinary FAT stick, or test whether it holds what it claims — a few keys each, with the request spelled out before anything is erased.
+
+![Drive tools in the terminal UI](docs/media/tui-tools.gif)
+
+**On the command line** the same binary is a tool for scripts — `list`, `flash`, `clone`, `backup`, `format`, `check` (see [Command line](#command-line)). It asks before erasing and refuses what the interface would refuse:
+
+![The command line](docs/media/tui-cli.gif)
 
 ```sh
 cargo install flashkraft-tui && flashkraft-tui
@@ -61,6 +71,16 @@ Cards that light up as each step is done, a drive picker with one-click multi-se
 |---|---|
 | ![](docs/media/gui-flashing.png) | ![](docs/media/gui-complete.png) |
 
+Nothing is erased before a dialog names every drive; an image can be given as a URL; and the **tools** button in the header opens the drive tools (back up, clone, format, capacity check). Recent flashes of all three front-ends are listed in Settings.
+
+| Confirm before erasing | Image from a URL | Recent flashes |
+|---|---|---|
+| ![](docs/media/gui-confirm.png) | ![](docs/media/gui-url.png) | ![](docs/media/gui-settings.png) |
+
+| Drive tools | Review before it runs | A capacity check at work |
+|---|---|---|
+| ![](docs/media/gui-tools.png) | ![](docs/media/gui-tools-review.png) | ![](docs/media/gui-tools-running.png) |
+
 ```sh
 cargo install flashkraft
 ```
@@ -72,6 +92,12 @@ A local, server-rendered page ([Topcoat](https://github.com/tokio-rs/topcoat)) i
 ![Web dashboard](docs/media/web-wide.png)
 
 ![Flashing three drives from the browser](docs/media/web-flashing.png)
+
+Under the buttons: **From URL…** downloads an image (with its checksum) and **Drive tools…** backs a drive up, clones it, formats it or checks it for fake capacity. The server re-checks every drive, and a tool that erases a drive must name that drive again in the request.
+
+| Drive tools | Flash from a URL | A capacity check at work |
+|---|---|---|
+| ![](docs/media/web-tools.png) | ![](docs/media/web-url.png) | ![](docs/media/web-tool.png) |
 
 <details>
 <summary>Medium, narrow and history views</summary>
@@ -150,7 +176,7 @@ Under the hood it is [`flashkraft_core::spawn_multi_flash`](crates/flashkraft-co
 - ✋ **Confirmation in every front-end** before anything is erased, naming each drive
 - 🌐 **Guarded web flashing** — loopback only, session token, server-side re-validation, explicit confirmation
 
-**Beyond flashing** — in every front-end (TUI: `F2` · GUI: the tools button in the header · web: **Drive tools…**) and on the [command line](#command-line)
+**Beyond flashing** — in every front-end (TUI: `F2` / `Ctrl+O` · GUI: the tools button in the header · web: **Drive tools…**) and on the [command line](#command-line)
 
 - 💾 **Back a drive up** to `.img`, `.img.gz`, `.img.zst` or `.img.xz`, with its checksum
 - 👯 **Clone** one drive onto others
@@ -300,7 +326,7 @@ flashkraft-tui check /dev/sdb                        # fake-capacity test (erase
 | Confirm | `y`/`Enter` flash · `n`/`b`/`Esc` back |
 | Flashing | `c`/`Esc` cancel (waits for the drive to be released) · `Tab` focus log |
 | Complete / error | `r` start over · `q`/`Esc` quit |
-| Drive tools (`F2` from the first two screens) | `↑↓` move · `Enter` choose · `y` run · `Esc` back, or stop a running tool |
+| Drive tools (`F2` or `Ctrl+O`, from the first two screens) | `↑↓` move · `Enter` choose · `y` run · `Esc` back, or stop a running tool |
 | Anywhere | `Ctrl+T` next theme · `Shift+T` theme panel · `Ctrl+C`/`Ctrl+Q` quit |
 
 ## Installing
@@ -374,12 +400,18 @@ Everything in `docs/media/` is generated in demo mode (fake drives, simulated wr
 
 ```sh
 just vhs-tui              # terminal GIFs + screenshots   (needs vhs)
-just screenshots-gui      # desktop GUI                    (macOS, window must be frontmost)
-just screenshots-web      # web dashboard                  (Chromium-based browser)
+just screenshots-gui      # desktop GUI                    (any OS: the app takes its own pictures)
+just screenshots-web      # web dashboard                  (Chromium-based browser; FLASHKRAFT_BROWSER=/path picks one)
 just media                # all of the above
 ```
 
-`FLASHKRAFT_SCENE=ready|drives|batch|flashing|complete` puts the GUI into a canned state (demo mode only).
+In demo mode the GUI can be put into a canned state, and can take a picture of itself and quit:
+
+```sh
+FLASHKRAFT_DEMO=1 FLASHKRAFT_SCENE=tools-running FLASHKRAFT_SHOT=shot.png flashkraft
+```
+
+Scenes: `ready` `drives` `batch` `confirm` `flashing` `complete` `url` `tools` `tools-review` `tools-running` `tools-done` `settings`. The tapes (`examples/vhs/*.tape`) wait for what they need on the screen rather than for a fixed time, and run one after the other: they share one demo home.
 
 ## Project structure
 

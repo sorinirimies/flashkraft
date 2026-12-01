@@ -11,10 +11,11 @@ Type "use examples/vhs/setup.nu demo-env; demo-env; clear"
 Enter
 Type "./target/debug/flashkraft-tui"
 Enter
-Sleep 2s
+Wait+Screen@30s /OS Image Writer/
 Type "/tmp/fk/debian-12.iso"
 Enter
-Sleep 1500ms
+Wait+Screen@15s /Lexar JumpDrive/
+Sleep 500ms
 Down
 Sleep 300ms
 Type "m"

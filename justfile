@@ -337,10 +337,10 @@ vhs-tui:
     @mkdir docs/media
     @for tape in (glob examples/vhs/*.tape) { print $"▶  ($tape)"; ^vhs $tape o> /dev/null }
 
-# GUI screenshots (macOS only; the window must be frontmost)
+# GUI screenshots (any OS: the app takes them itself in demo mode)
 screenshots-gui theme="Tokyo Night":
     cargo build -p flashkraft
-    nu examples/capture/gui.nu docs/media "{{ theme }}" home ready drives batch flashing complete
+    nu examples/capture/gui.nu docs/media "{{ theme }}" home ready drives batch confirm flashing complete url tools tools-review tools-running tools-done settings
 
 # Web screenshots (needs a Chromium-based browser)
 screenshots-web theme="Tokyo Night": build-web bundle-web
