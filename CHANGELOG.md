@@ -4,6 +4,65 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [3.0.0](https://github.com/sorinirimies/flashkraft/compare/v2.5.3...v3.0.0) — 2026-12-01
+
+### ⚠️ Breaking changes
+
+- Harden the flash pipeline and align the three front-ends ([`1b05e6e`](https://github.com/sorinirimies/flashkraft/commit/1b05e6e39d9dae4bb0a8a7b2a6fa9abc9c74ce47))
+
+### ✨ Features
+
+- Drive tools in the GUI and the web dashboard ([`0b62f64`](https://github.com/sorinirimies/flashkraft/commit/0b62f648b18e6d3596fc3cddc4067db35dd28e20))
+- **tui:** Drive tools screen (F2) — backup, clone, format, capacity check ([`6c3ec85`](https://github.com/sorinirimies/flashkraft/commit/6c3ec85ca655d3e23d1b4ef8ec9103ba53acef0a))
+- Format a drive as an ordinary FAT stick; check for fake capacity ([`a70682b`](https://github.com/sorinirimies/flashkraft/commit/a70682b0c9c6f26feb18dfaf486fc119263e65aa))
+- **core:** Block maps (.bmap) — write only the blocks that hold data ([`e4c8281`](https://github.com/sorinirimies/flashkraft/commit/e4c82812458704d0a47ef3a7d324d5cf392a14ff))
+- Command line (list, flash, clone, backup); drive backup and clone ([`cada4fa`](https://github.com/sorinirimies/flashkraft/commit/cada4facff5e994ebe877dd4f125072d455bd255))
+- Flash from a URL in all three front-ends ([`4d71f18`](https://github.com/sorinirimies/flashkraft/commit/4d71f188d721bf9a05bb2323ce72339a92559649))
+- **core:** Unpack compressed images while writing; check published checksums ([`f8ce9e8`](https://github.com/sorinirimies/flashkraft/commit/f8ce9e87a76e7eb336ec05d56613297a3704d1aa))
+- Harden the flash pipeline and align the three front-ends ([`1b05e6e`](https://github.com/sorinirimies/flashkraft/commit/1b05e6e39d9dae4bb0a8a7b2a6fa9abc9c74ce47))
+
+### 🐛 Bug fixes
+
+- **gui:** Wait for the helper's last words before explaining its failure ([`ffd5f55`](https://github.com/sorinirimies/flashkraft/commit/ffd5f550d496edac570b35e2d48b3a942c100375))
+- **security:** Resolve nightly audit/deny findings (lettre, rusqlite, tokio, chrono ignore) ([`f8e9b41`](https://github.com/sorinirimies/flashkraft/commit/f8e9b415e78e6c4290c87062391f3f7340ddd42e))
+
+### 📚 Documentation
+
+- Compressed images, URLs, checksums, block maps, the command line and the drive tools ([`5b8aa76`](https://github.com/sorinirimies/flashkraft/commit/5b8aa769284c63e582a2e70fd19df9698d50a3ad))
+- Describe privileges, platform support and supported images; add SECURITY, CONTRIBUTING and ARCHITECTURE ([`a3859f2`](https://github.com/sorinirimies/flashkraft/commit/a3859f26f470a51ed759052a5f7e7f3ee6f9fa6f))
+
+### 🧪 Tests
+
+- **web:** Never hand the same port to two parallel tests ([`825346d`](https://github.com/sorinirimies/flashkraft/commit/825346d904764e230b789cbee335a1a8c62a01f6))
+- **core:** Release the exclusively held target before reading it back (Windows) ([`ad232ab`](https://github.com/sorinirimies/flashkraft/commit/ad232ab0166b1d344a378ae585b41306ee0cb2da))
+- Compare paths as paths so the tools tests pass on Windows; ci: test every crate on macOS and Windows ([`c29d875`](https://github.com/sorinirimies/flashkraft/commit/c29d8751c72d49171589293c3438f7f4bed6bd70))
+- **fuzz:** Fuzz the mount table, image detection and the helper wire format ([`c9bd2a9`](https://github.com/sorinirimies/flashkraft/commit/c9bd2a961715e85e02eb526d3c86f9171bbc548e))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-01 ([`49a881c`](https://github.com/sorinirimies/flashkraft/commit/49a881c9d1010bee2885da8257cd59e92b2a467b))
+- Nightly cargo update 2026-11-30 ([`b3115e8`](https://github.com/sorinirimies/flashkraft/commit/b3115e86350e6eb914c45412ef7d0539177324ee))
+- Nightly cargo update 2026-11-29 ([`a9fcb49`](https://github.com/sorinirimies/flashkraft/commit/a9fcb49bab33763590d2bd724fb19a57af38f3ee))
+- Nightly cargo update 2026-11-28 ([`1526e9a`](https://github.com/sorinirimies/flashkraft/commit/1526e9a95480108582aa62c7b898e341953e1161))
+- Nightly cargo update 2026-11-27 ([`6edf653`](https://github.com/sorinirimies/flashkraft/commit/6edf653d2b5a9a6dffd879354b4178f729a12fe0))
+- Nightly cargo update 2026-11-26 ([`45b6b77`](https://github.com/sorinirimies/flashkraft/commit/45b6b771a61be3aa177e0a83cdeaec2d3dd62d3f))
+- Resolve to MSRV-compatible versions so nightly updates keep the 1.90 check green ([`043c3db`](https://github.com/sorinirimies/flashkraft/commit/043c3dbeeda8e76bf9ddd7d10dd70f278c7426ab))
+- Nightly cargo update 2026-11-24 ([`baf642f`](https://github.com/sorinirimies/flashkraft/commit/baf642fdbb6b760c37213248cfd83b09c276f1df))
+- Pin notify-types 2.2.0 (2.3.x needs rustc 1.91, MSRV is 1.90) ([`6af6f2c`](https://github.com/sorinirimies/flashkraft/commit/6af6f2c3070cae7714442131b2f7ccdfd594f4c6))
+- Nightly cargo update 2026-11-24 ([`021b8e9`](https://github.com/sorinirimies/flashkraft/commit/021b8e98c6fc77f53c075bc8ed97e37898ae3fe3))
+- Update cookie/url/rustix for RUSTSEC-2026-0594, -0592, -0486 ([`f514799`](https://github.com/sorinirimies/flashkraft/commit/f5147995af4597ab61b3a8c23655df48f9cb6f0c))
+
+### 📦 Build
+
+- **core:** Make the downloader a default feature ([`7f5ae2a`](https://github.com/sorinirimies/flashkraft/commit/7f5ae2a7669326b91ba67eba07adfd25e0f97ca6))
+
+### 🔄 CI and release
+
+- Add a coverage floor and flash a loop device as root ([`21770c4`](https://github.com/sorinirimies/flashkraft/commit/21770c4ef730bf62ea40606c95c4932f7e67f36d))
+- Move the nightly failure notice into scripts/ci/notify_failure.nu ([`b855719`](https://github.com/sorinirimies/flashkraft/commit/b8557191e1c8b7d95b36415f8913f0cc37905c1a))
+- Open an issue when the nightly fails; fix header comment ([`a2406ed`](https://github.com/sorinirimies/flashkraft/commit/a2406ed75540ce23dc927344a88c3d0b043c8ba9))
+- Bump softprops/action-gh-release from 2 to 3 (#4) ([`2e8b1c6`](https://github.com/sorinirimies/flashkraft/commit/2e8b1c67dc1d5dda071d88af3eea14dee08398b0))
+
 ## [2.5.3](https://github.com/sorinirimies/flashkraft/compare/v2.5.2...v2.5.3) — 2026-11-19
 
 ### 🧪 Tests
