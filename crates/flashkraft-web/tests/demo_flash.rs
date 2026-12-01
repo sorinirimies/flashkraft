@@ -42,6 +42,24 @@ fn http(
     (status, body.to_string())
 }
 
+/// A port nothing listens on, and that no other test of this binary was
+/// given: the tests run in parallel, and a port found free by binding and
+/// releasing it can be found "free" by the next test too.
+fn free_port() -> u16 {
+    static HANDED_OUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut handed_out = HANDED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("find a free port")
+            .port();
+        if !handed_out.contains(&port) {
+            handed_out.push(port);
+            return port;
+        }
+    }
+}
+
 /// The server process; killed when the test ends, however it ends.
 struct Server {
     child: Child,
@@ -61,10 +79,7 @@ impl Server {
     /// Start `flashkraft-web --demo` on a free port. `step_ms` is the pace
     /// of the simulated flash.
     fn start(step_ms: &str, extra: &[&str]) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("find a free port")
-            .port();
+        let port = free_port();
         let config = tempfile::tempdir().expect("settings directory");
         let child = Command::new(env!("CARGO_BIN_EXE_flashkraft-web"))
             .args(["--demo", "--no-open", "--port", &port.to_string()])
@@ -78,7 +93,7 @@ impl Server {
             .stderr(Stdio::null())
             .spawn()
             .expect("start flashkraft-web");
-        let server = Self {
+        let mut server = Self {
             child,
             port,
             config_path: config.path().to_path_buf(),
@@ -86,10 +101,24 @@ impl Server {
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            server.assert_alive();
             assert!(Instant::now() < deadline, "the server did not come up");
             std::thread::sleep(Duration::from_millis(50));
         }
+        // Something answers on the port — make sure it is our server, not
+        // one that happened to be there while ours failed to bind.
+        std::thread::sleep(Duration::from_millis(50));
+        server.assert_alive();
         server
+    }
+
+    fn assert_alive(&mut self) {
+        let exited = self.child.try_wait().expect("ask after the server");
+        assert!(
+            exited.is_none(),
+            "flashkraft-web exited at once ({exited:?}); is port {} taken?",
+            self.port
+        );
     }
 
     fn get(&self, target: &str) -> (u16, String) {
@@ -290,6 +319,7 @@ fn the_binary_lists_its_themes() {
 
 /// Serves `body` at any path, once per connection, on a free port.
 fn serve_file(body: Vec<u8>) -> u16 {
+    // Bound here and kept: this port cannot be given to anyone else.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("address").port();
     std::thread::spawn(move || {
