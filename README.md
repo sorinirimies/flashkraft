@@ -85,8 +85,8 @@ A local, server-rendered page ([Topcoat](https://github.com/tokio-rs/topcoat)) i
 - Responsive on the same breakpoints as the TUI (wide ≥ 980 px, medium ≥ 700 px, narrow below)
 - All 43 themes as CSS custom properties; `?theme=Nord`, or the one saved by the TUI
 - `?image=/path/to.iso` checks the image against every drive
-- JSON API: `/api/drives`, `/api/history`, `/api/themes`, `/api/health`
-- **Flash from the browser:** type an image path, tick the drives, press **Flash**, confirm the dialog. Progress streams per drive; **Cancel all** stops everything
+- JSON API: `/api/drives`, `/api/flash`, `/api/flash/cancel`, `/api/browse`, `/api/history`, `/api/themes`, `/api/health` ([details](crates/flashkraft-web/README.md#api))
+- **Flash from the browser:** type an image path or pick one in the server-side file browser, tick the drives, press **Flash**, confirm the dialog. Progress streams per drive; **Cancel all** stops everything
 - `--read-only` turns flashing off completely
 
 ```sh
@@ -104,11 +104,11 @@ A page that can erase disks has to be hard to abuse. Every flash must pass **all
 2. **No DNS rebinding.** The `Host` header must be `localhost` / a loopback address.
 3. **Per-session token.** A random 128-bit token (`x-flashkraft-token`) is generated at start-up and embedded only in pages the server serves, so another website cannot read it. It is compared in constant time.
 4. **No cross-site requests.** Topcoat's origin policy rejects cross-origin POSTs, and the endpoint only accepts `application/json` (browsers will not send that cross-site without a pre-flight, which is never granted).
-5. **Server-side re-validation.** Device paths from the browser are only *names*: each one is matched against a fresh drive scan and re-checked with the same rules as the TUI/GUI — system drives, read-only media and too-small drives are refused. Arbitrary paths such as `/dev/sda` or `/etc/passwd` never reach the writer.
+5. **Server-side re-validation.** Device paths from the browser are only *names*: each one is matched against a fresh drive scan and re-checked by the same function the TUI and GUI use — system drives, read-only media, too-small drives and compressed images are refused. Arbitrary paths such as `/dev/sda` or `/etc/passwd` never reach the writer.
 6. **Explicit confirmation.** The request must state the exact number of drives being erased (the UI shows a dialog listing each one).
 7. **One job at a time**, at most 16 drives.
 
-Privileges follow the TUI model: the process drops root at start-up and regains it only inside the flash pipeline (setuid install, or `sudo` re-exec on Linux).
+Privileges follow the TUI model (see [Privileges](#privileges)). A server that cannot flash — `--read-only`, `--demo`, or bound to a network address — never asks for a password.
 
 ## Flash several drives at once
 
@@ -119,7 +119,8 @@ Mark any number of drives, press flash, and each gets its own worker, progress b
 - **GUI:** open *Select target* and click **+ Add** on each drive, then **Use N marked**
 - Up to **4 drives are written in parallel** (USB hubs share bandwidth); the rest queue
 - One failing drive never stops the others — you get a per-drive verdict at the end
-- **Cancel** stops everything; queued drives never start
+- **Cancel** stops everything; queued drives never start, and the batch is only reported as stopped once no drive is being written any more
+- Drives that were written are recorded in the history even when another drive of the batch failed
 - Every drive is checked with the same safety rules as a single flash (no system disks, no read-only media, must be big enough)
 
 Under the hood it is [`flashkraft_core::spawn_multi_flash`](crates/flashkraft-core/src/multi_flash.rs): one `Receiver<MultiUpdate>` carrying tagged per-device updates and one final summary, plus `MultiState` to fold the stream into UI state.
@@ -127,42 +128,87 @@ Under the hood it is [`flashkraft_core::spawn_multi_flash`](crates/flashkraft-co
 ## Features
 
 - ⚡ **Pure-Rust flash engine** — `std::fs`, `nix` ioctls and `sha2`; no `dd`
-- 🔒 **Verified writes** — SHA-256 of the image is compared against a read-back of the device
+- 🔒 **Verified writes** — the image is hashed (SHA-256) while it is written; the device is then read back from the medium, not from the page cache, and compared
+- 📈 **Progress that means something** — written data is forced to the device every 32 MiB, so the bar follows the drive, not the kernel's write cache
+- 🧲 **Unmounts** every partition of the target first, including ones mounted at paths with spaces
 - 🔄 **Partition-table refresh** — `BLKRRPART`, so the stick boots first time
-- 🧲 **Lazy unmount** of every partition before writing
-- 🛡️ **Safe drive selection** — system drives blocked, undersized and read-only drives refused, huge drives warned
-- 🔌 **Hot-plug aware** — the drive list updates when you plug or unplug
+- 🛡️ **Safe drive selection** — system drives blocked (also when the system sits on LVM/LUKS on that disk, or swaps to it), the drive that holds the image blocked, undersized and read-only drives refused, huge drives warned
+- 🚫 **No silent bad flashes** — a compressed image (`.xz`, `.gz`, `.zip`, …) or virtual disk (`.qcow2`, `.vhdx`, …) is recognised by its content and refused instead of being written as it is; an ISO without a partition table (typical for Windows installers) gets a warning
+- ✋ **Confirmation in every front-end** before anything is erased, naming each drive
+- 🔌 **Hot-plug aware** — the drive list updates when you plug or unplug, or put a card into a reader
+- 🕓 **One history** — flashes from the TUI, GUI and web are shown together in all three
 - 🎨 **43 themes** shared by all three front-ends (`flashkraft-core`)
 - 🌐 **Guarded web flashing** — loopback only, session token, server-side re-validation, explicit confirmation
-- 🧪 **Demo mode** — `FLASHKRAFT_DEMO=1` shows fake drives and *simulates* writes; it can never touch a real device
+- 🧪 **Demo mode** — `FLASHKRAFT_DEMO=1` shows fake drives and *simulates* writes; it can never touch a real device and never asks for a password
+
+## Platform support
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Automated tests | unit tests, fuzzing, HTTP end-to-end in demo mode | unit tests in CI | unit tests in CI |
+| A full flash on a real device | ✅ (and `just test-loop` on a loop device) | ⚠️ **not yet confirmed** | ⚠️ **not yet confirmed** |
+| Drives offered | USB disks, SD cards in built-in readers | external USB disks | USB disks |
+| Getting root | asks through `sudo` / `pkexec`; or setuid install | asks through `sudo` (TUI, web); or setuid install | run as Administrator |
+| Hot-plug | ✅ | ✅ | drive letters only |
+
+Linux is where FlashKraft is developed and used. The macOS and Windows code paths (unmounting, capacity check, sector-aligned raw I/O, volume locking, privilege drop) follow each platform's rules, compile, and pass their unit tests in CI — but a complete flash on those systems has not been confirmed by the maintainers. Treat them as experimental and please report what you see.
+
+## Supported images
+
+Raw disk images, written byte for byte: `.iso` (hybrid), `.img`, `.raw`, `.bin`, `.wic`.
+
+Not supported — and refused with an explanation rather than written: compressed files (`gzip`, `xz`, `bzip2`, `zstd`, `zip`, `7z`) and virtual-disk containers (`qcow2`, `vhd`, `vhdx`, `vmdk`). Unpack or convert them first (`xz -d`, `qemu-img convert -O raw`).
 
 ## How flashing works
 
-On Unix, FlashKraft uses a checked **setuid privilege-drop** model. The installed binary immediately drops effective root before starting the UI or the Tokio runtime. The core pipeline temporarily regains root only for operations that need it:
-
 ```
-Unprivileged GUI / TUI
+TUI / GUI / web                      always running as you, never as root
   └─ flash worker (flashkraft_core::flash_worker)
-       └─ pipeline thread
-            1. UNMOUNTING  — detaches target partitions
-            2. PREPARING   — opens the target once, exclusively, and checks its exact capacity
-            3. WRITING     — streams exactly the snapshotted image length in 4 MiB chunks
-            4. SYNCING     — fsyncs the retained handle
-            5. REREADING   — refreshes the partition table through that handle
-            6. VERIFYING   — re-hashes the image and reads the device back
-            7. DONE        — releases ownership and reports success
+       └─ pipeline thread (flashkraft_core::flash_helper)
+            1. CHECK       — image exists, is not empty, is not a compressed file; target is a whole disk
+            2. UNMOUNTING  — unmounts every partition of the target
+            3. OPEN        — opens the target once, exclusively, and reads its exact capacity
+            4. WRITING     — copies the image in 4 MiB blocks, hashing it on the way,
+                             and forces the data to the device every 32 MiB
+            5. SYNCING     — fsyncs the retained handle
+            6. REREADING   — refreshes the partition table through that handle
+            7. VERIFYING   — drops the cached pages, reads the device back, compares SHA-256
+            8. DONE
 ```
 
-The retained handle prevents `/dev/sdb` from resolving to a different device between writing and verification. Running interactively as root is rejected; launch the installed setuid binary as a normal user.
+The handle opened in step 3 is used to the end, so `/dev/sdb` cannot come to mean a different device between writing and verification.
+
+### Privileges
+
+Writing a raw device needs root. FlashKraft never runs its interface as root; it becomes root for single operations (open the device node, unmount, two ioctls) and drops back at once, under a process-wide lock.
+
+| Front-end | Plain install (`cargo install`, packages) | setuid-root binary (optional) |
+|---|---|---|
+| TUI, web | re-starts itself once through `sudo` (or `pkexec`) when launched, then drops to your user and groups | no prompt |
+| GUI on macOS | — (use the TUI, or a setuid install) | no prompt |
+| GUI on Linux | starts a small headless helper through `pkexec` for each flash; the window itself stays unprivileged | no prompt |
+
+- Root is only ever used to open **device nodes**. A regular file you cannot write stays unwritable.
+- The GUI's helper takes its image and devices from the command line, so it trusts nothing about them: it runs only when started by root (it cannot be used to borrow a setuid bit), drops to your user to read the image, and flashes only drives that its **own** drive detection finds and that pass the same checks as in the UI.
+- Starting a front-end from a root shell is refused: there is no user to drop to.
+
+A setuid install is optional and only saves the password prompt:
+
+```sh
+sudo install -o root -g root -m 4755 target/release/flashkraft-tui /usr/local/bin/
+```
+
+Prefer it for the TUI. A setuid GUI works, but it puts a graphics stack into a process that can become root; the `pkexec` helper keeps the two apart. See [SECURITY.md](SECURITY.md).
 
 ### The flash worker
 
 Every front-end drives the pipeline through one shared worker ([`flash_worker.rs`](crates/flashkraft-core/src/flash_worker.rs)) instead of its own bridge code:
 
 - **Exactly one verdict.** The stream always ends with one `Completed` or `Failed` — even if the pipeline thread panics or exits silently — so a UI can never wait forever.
-- **No polling.** The worker blocks on the pipeline's channel and forwards updates the instant they exist (the TUI used to wake every 100 ms).
-- **Honest cancel.** A cancel is reported only after the pipeline thread has really stopped writing the device.
-- **Back-pressure.** The GUI bridge uses a blocking `send`; a plain `try_send` on a full channel used to kill the bridge mid-flash.
+- **No polling.** The worker blocks on the pipeline's channel and forwards updates the instant they exist.
+- **Honest cancel.** A cancel is reported only after the pipeline thread has really stopped writing the device. All three front-ends wait for that: the screen says "Stopping…" until the drive is released.
+- **Typed stages.** Updates carry the stage as a value (`FlashUpdate::Stage`), not as a label to be compared.
+- **One progress model.** Writing is the first half of the bar and verification the second, for one drive or many, in every front-end ([`overall_progress`](crates/flashkraft-core/src/flash_helper/mod.rs)).
 - **Pre-flight.** Missing, empty, non-regular or non-UTF-8 paths are rejected with a precise message before any thread starts.
 
 ### Why not `dd`?
@@ -171,7 +217,8 @@ Every front-end drives the pipeline through one shared worker ([`flash_worker.rs
 |---|---|---|
 | Shell dependency | ✗ bash, coreutils | ✓ pure Rust |
 | Progress | `\r`-terminated, locale-dependent | ✓ typed events |
-| Write verification | ✗ none | ✓ SHA-256 read-back |
+| Write verification | ✗ none | ✓ SHA-256 read-back from the medium |
+| Compressed image by mistake | ✗ written as it is | ✓ refused |
 | Partition-table refresh | ✗ not done | ✓ `BLKRRPART` |
 | Several drives at once | ✗ one process each | ✓ one click |
 | Error reporting | ✗ exit code | ✓ message on every failure path |
@@ -184,25 +231,32 @@ Every front-end drives the pipeline through one shared worker ([`flash_worker.rs
 | Select drive | `↑↓`/`jk` move · `Enter`/`Space` select · **`m` mark for multi-flash** · `r`/`F5` refresh · `b`/`Esc` back |
 | Drive info | `f`/`Enter` continue · `b`/`Esc` back |
 | Confirm | `y`/`Enter` flash · `n`/`b`/`Esc` back |
-| Flashing | `c`/`Esc` cancel · `Tab` focus log |
+| Flashing | `c`/`Esc` cancel (waits for the drive to be released) · `Tab` focus log |
 | Complete / error | `r` start over · `q`/`Esc` quit |
 | Anywhere | `Ctrl+T` next theme · `Shift+T` theme panel · `Ctrl+C`/`Ctrl+Q` quit |
 
 ## Installing
 
-### Installing via Nix
-
-The flake builds plain, unprivileged binaries into `/nix/store` — `nix run` alone is enough to browse images and enumerate drives, but the flash pipeline will refuse to open raw block devices with:
-
-```
-Cannot open target '/dev/sda' for exclusive read/write access: Unable to acquire
-root privileges: EPERM: Operation not permitted. Raw devices require a
-setuid-root FlashKraft installation.
+```sh
+cargo install flashkraft-tui     # terminal
+cargo install flashkraft         # desktop
+cargo install flashkraft-web     # browser
 ```
 
-This is expected: `/nix/store` paths are immutable and typically mounted `nosuid`, so a store binary can never carry the setuid bit itself. Two supported ways to get a working privileged install:
+Release archives and packages are on the [releases page](https://github.com/sorinirimies/flashkraft/releases). No install step sets a setuid bit; see [Privileges](#privileges) for how root is obtained and for the optional setuid install.
 
-**NixOS** — use the flake's `nixosModules.default`, which wires up a proper `security.wrappers` entry (a setuid-root wrapper at `/run/wrappers/bin/flashkraft` that execs the real store binary):
+The GUI needs X11 or Wayland and, on Linux, `pkexec` (polkit) to flash. The TUI works in any terminal.
+
+### Nix
+
+```sh
+nix run github:sorinirimies/flashkraft                   # GUI
+nix run github:sorinirimies/flashkraft#flashkraft-tui    # TUI
+```
+
+These run like any plain install: the TUI asks through `sudo` when it starts, the GUI through `pkexec` when a flash starts. The flake does not package `flashkraft-web` yet.
+
+On NixOS you can add a setuid wrapper for password-free flashing with the GUI (binaries in `/nix/store` can never be setuid themselves):
 
 ```nix
 {
@@ -211,22 +265,11 @@ This is expected: `/nix/store` paths are immutable and typically mounted `nosuid
 }
 ```
 
-Then launch the wrapper (first on `PATH` on NixOS), not `nix run`:
-
-```bash
-flashkraft
-```
-
-**Non-NixOS Nix** — build with Nix, then install with the setuid bit the same way `just install` does for a Cargo build:
-
-```bash
-just install-nix        # GUI
-just install-nix tui    # TUI
-```
+Then launch `flashkraft` (the wrapper is first on `PATH`), not `nix run`.
 
 ### Build
 
-Only `flashkraft-web` needs **Rust 1.98+** (Topcoat requires it); the other crates build on older toolchains. Update with `rustup update stable`.
+The workspace needs **Rust 1.90+** (edition 2024); `flashkraft-web` needs **1.98+** (Topcoat requires it). Update with `rustup update stable`.
 
 ```sh
 git clone https://github.com/sorinirimies/flashkraft.git && cd flashkraft
@@ -234,19 +277,26 @@ cargo build --release                       # everything
 cargo build --release -p flashkraft         # GUI
 cargo build --release -p flashkraft-tui     # TUI
 cargo build --release -p flashkraft-web     # web
+just install                                # cargo install all three from this checkout
 ```
 
-Unix installs: a root-owned setuid binary via `just install`. GUI needs X11 or Wayland; the TUI works in any terminal.
+### Settings
+
+Each front-end keeps a small JSON file (`tui-settings.json`, `gui-settings.json`, `web-settings.json`) in the OS config directory — `~/.config/flashkraft/` on Linux. Set `FLASHKRAFT_CONFIG_DIR` to use another directory. The flash history in the three files is read as one list.
 
 ### Develop
 
 ```sh
 just test                 # whole workspace
-just check-all            # fmt + clippy + tests + docs
-just fuzz-smoke            # nightly + cargo-fuzz: core parsers, web request guards, TUI key sequences, GUI reducer
+just check-all            # fmt + clippy + tests + docs + scripts
+just coverage             # line coverage (cargo-llvm-cov)
+just test-loop            # the pipeline on a loop device (asks through sudo; no real drive is touched)
+just fuzz-all             # nightly + cargo-fuzz: parsers, mount table, image detection, web request guards, helper wire format, TUI keys, GUI reducer
 just demo-web             # web dashboard with fake drives
 FLASHKRAFT_DEMO=1 cargo run -p flashkraft-tui
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Regenerating the screenshots
 
@@ -268,19 +318,22 @@ flashkraft/
 ├── crates/
 │   ├── flashkraft-core/     shared logic — no UI deps
 │   │   └── src/
-│   │       ├── flash_helper.rs    privileged pipeline (unmount → write → sync → verify)
+│   │       ├── flash_helper/      the pipeline (mod.rs), credentials (privilege.rs), Win32 (windows.rs)
 │   │       ├── flash_worker.rs    ★ one worker for every front-end: one verdict, no polling
 │   │       ├── multi_flash.rs     ★ flash N drives at once + MultiState for UIs
-│   │       ├── settings.rs        read the GUI/TUI settings + history, record web flashes
+│   │       ├── mounts.rs          the mount table, parsed once for everybody
+│   │       ├── settings.rs        settings directory, merged history, atomic writes
 │   │       ├── commands/          drive detection, hot-plug, demo mode
-│   │       ├── domain/            DriveInfo, ImageInfo, constraints, history
+│   │       ├── domain/            DriveInfo, ImageInfo + ImageFormat, constraints, history
 │   │       └── theme/             the 43 themes
 │   ├── flashkraft-tui/      Ratatui app  (core/ state+update, ui/ screens+chrome)
-│   ├── flashkraft-gui/      Iced app     (core/ Elm architecture, ui/ screens+components)
+│   ├── flashkraft-gui/      Iced app     (core/ Elm architecture, ui/ screens+components, privileged_helper)
 │   └── flashkraft-web/      Topcoat app  (pages, components, data, api, style, theme)
+├── fuzz/                    cargo-fuzz targets
+├── scripts/                 Nushell scripts for CI, release and packaging (with tests)
 ├── examples/vhs/            VHS tapes + the demo environment (setup.nu)
 ├── examples/capture/        GUI / web screenshot scripts
-└── docs/media/              generated GIFs and screenshots (GIFs via Git LFS)
+└── docs/                    ARCHITECTURE.md, generated GIFs and screenshots (GIFs via Git LFS)
 ```
 
 > GIFs are stored with [Git LFS](https://git-lfs.github.com/): run `git lfs install && git lfs pull` after cloning if they look broken.

@@ -17,7 +17,7 @@ Live mode needs the Topcoat asset bundle (`topcoat asset bundle --package flashk
 
 ## Safety
 
-Flashing is accepted only when the server is bound to loopback, the `Host` header is loopback, the request carries the per-session token, the body is JSON from the same origin, every device is re-detected and re-validated on the server (no system drives, no read-only media, must fit), the exact drive count is confirmed, and no other flash is running. See the [main README](https://github.com/sorinirimies/flashkraft#why-flashing-from-a-web-page-is-safe) for details.
+Flashing is accepted only when the server is bound to loopback, the `Host` header is loopback, the request carries the per-session token, the body is JSON from the same origin, every device is re-detected and re-validated on the server (no system drives, no read-only media, must fit, image not compressed), the exact drive count is confirmed, and no other flash is running. A server that cannot flash (`--read-only`, `--demo`, or bound to a network address) never asks for a password. See the [main README](https://github.com/sorinirimies/flashkraft#why-flashing-from-a-web-page-is-safe) for details.
 
 ## API
 
@@ -26,7 +26,8 @@ Flashing is accepted only when the server is bound to loopback, the `Host` heade
 | `GET /api/drives?image=` | drives, fit, history |
 | `GET /api/flash` | current flash job and per-drive progress |
 | `POST /api/flash` | start `{image, devices[], confirm}` (needs token) |
-| `POST /api/flash/cancel` | stop (needs token) |
+| `POST /api/flash/cancel` | stop (needs token); the job ends once no drive is written any more |
+| `GET /api/browse?path=` | directories and image files for the picker (needs token) |
 | `GET /api/history`, `/api/themes`, `/api/health` | |
 
 MIT

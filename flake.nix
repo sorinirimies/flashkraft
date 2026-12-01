@@ -137,12 +137,11 @@
         };
 
         apps = {
-          # NOTE: `nix run` executes the plain, non-setuid store binary — it
-          # can select images and enumerate drives, but the flash pipeline
-          # will refuse to open raw block devices ("Raw devices require a
-          # setuid-root FlashKraft installation"). Use the NixOS module below
-          # (`programs.flashkraft.enable = true;`) or `just install-nix` for
-          # a working privileged install.
+          # `nix run` executes the plain store binary. It flashes like any
+          # unprivileged build: the TUI asks for root through sudo when it
+          # starts, the GUI through pkexec (polkit) when a flash starts.
+          # The NixOS module below adds an optional setuid wrapper for
+          # password-free flashing.
           default = flake-utils.lib.mkApp {
             drv = flashkraft-gui;
             name = "flashkraft";
@@ -166,13 +165,14 @@
     )
     // {
       # ── NixOS module ───────────────────────────────────────────────────────
-      # FlashKraft's flash pipeline requires the installed binary to carry the
-      # setuid-root bit (see README.md "How flashing works"). Binaries built
-      # by Nix live in the immutable, typically nosuid-mounted /nix/store, so
-      # they can never be setuid themselves. NixOS solves this exact class of
-      # problem with `security.wrappers`: a small setuid-root wrapper is
-      # installed at /run/wrappers/bin (a regular, suid-capable filesystem)
-      # that execs the real, unprivileged store binary.
+      # Optional: flash without a password prompt. The flash pipeline opens
+      # raw block devices, which needs root. Without this module FlashKraft
+      # asks for it (sudo / pkexec). With it, a setuid-root wrapper starts the
+      # GUI, which drops root at once and regains it only to open a device.
+      #
+      # Binaries built by Nix live in the immutable, typically nosuid-mounted
+      # /nix/store, so they can never be setuid themselves; `security.wrappers`
+      # installs the wrapper at /run/wrappers/bin instead.
       #
       # Usage, in a NixOS configuration:
       #
