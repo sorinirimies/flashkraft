@@ -11,14 +11,24 @@ pub(in crate::ui) fn render_flashing(
 
     render_header(frame, hdr, "Flashing…", theme_name, pal);
     let log_hint = if app.log_focused {
-        "↑/↓ j/k scroll • PgUp/PgDn page • Home/End jump • Tab unfocus"
+        "Unfocus the log (↑/↓ j/k scroll · PgUp/PgDn page · Home/End jump)"
     } else {
-        "Tab focus Log to scroll"
+        "Focus the log to scroll it"
     };
     render_footer(
         frame,
         ftr,
-        &[("C / Esc", "Cancel flash"), ("Tab", log_hint)],
+        &[
+            (
+                "C / Esc",
+                if app.cancelling {
+                    "Stopping…"
+                } else {
+                    "Cancel flash"
+                },
+            ),
+            ("Tab", log_hint),
+        ],
         pal,
     );
 

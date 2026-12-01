@@ -102,9 +102,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         _ => {}
     }
 
-    // F2 opens the drive tools from the two screens where no flash is under
-    // way. (A function key: it works while the path is being typed, too.)
-    if key.code == KeyCode::F(2)
+    // F2 — or Ctrl+O, for keyboards and terminals where function keys are
+    // awkward — opens the drive tools from the two screens where no flash is
+    // under way. Neither is a letter, so both work while a path is typed.
+    let tools_key = key.code == KeyCode::F(2)
+        || (key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL);
+    if tools_key
         && matches!(app.screen, AppScreen::SelectImage | AppScreen::SelectDrive)
         && app.download.is_none()
     {

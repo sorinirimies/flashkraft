@@ -26,6 +26,7 @@ flashkraft-core = { workspace = true }
 # ── GUI framework ─────────────────────────────────────────────────────────────
 iced       = { workspace = true }
 iced_fonts = { workspace = true }
+png        = { workspace = true }
 rfd        = { workspace = true }
 
 # ── Async utilities ───────────────────────────────────────────────────────────

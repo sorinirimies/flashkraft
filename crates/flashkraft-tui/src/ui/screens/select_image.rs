@@ -45,13 +45,16 @@ pub(in crate::ui) fn render_select_image(
     // Instruction panel
     let instr = Paragraph::new(vec![
         Line::from(vec![
-            Span::styled("Enter the full path to an ", Style::default().fg(pal.muted)),
             Span::styled(
-                ".iso / .img / .xz / .gz / .zst / .zip — or an https:// URL",
+                "Enter the full path to an image (",
+                Style::default().fg(pal.muted),
+            ),
+            Span::styled(
+                ".iso .img .xz .gz .zst .zip",
                 Style::default().fg(pal.border).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " file to flash onto your USB drive.",
+                ") or an https:// URL to flash onto your USB drive.",
                 Style::default().fg(pal.muted),
             ),
         ]),

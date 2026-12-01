@@ -284,7 +284,9 @@
         drive.append(o);
       }
       const usable = [...drive.options].filter((o) => !o.disabled);
-      drive.value = (usable.find((o) => o.value === wanted) || usable[0])?.value ?? '';
+      // Else a removable drive first: the system disk is only ever *read*.
+      const removable = usable.find((o) => !drives.find((d) => d.device === o.value)?.system);
+      drive.value = (usable.find((o) => o.value === wanted) || removable || usable[0])?.value ?? '';
     };
     const hint = el('p', 'dim');
     const dest = el('input'); dest.type = 'text'; dest.spellcheck = false; dest.placeholder = '/home/you/stick.img.zst';
@@ -528,5 +530,11 @@
   }).observe(document.body, { childList: true, subtree: true });
   syncBoxes();
   poll();
-  if (enabled) { pollDownload(); pollTool(); }
+  if (enabled) {
+    pollDownload();
+    pollTool();
+    // A link can open a dialog straight away: /#tools or /#url.
+    if (location.hash === '#tools') toolsDialog();
+    if (location.hash === '#url') urlDialog();
+  }
 })();

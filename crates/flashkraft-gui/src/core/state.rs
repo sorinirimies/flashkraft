@@ -264,8 +264,13 @@ impl FlashKraft {
     ///
     /// `FLASHKRAFT_SCENE` = `ready` (image + one drive), `drives` (the drive
     /// picker with the image chosen), `batch` (picker with three marked
-    /// drives), `flashing` (three drives being flashed — simulated) or
-    /// `complete`. Anything else leaves the start screen.
+    /// drives), `confirm` (the "erase these drives?" dialog over three
+    /// marked drives), `flashing` (three drives being flashed — simulated),
+    /// `complete`, `url` (a URL typed in its field), `tools` (the drive
+    /// tools form), `tools-review` (its confirmation of a format),
+    /// `tools-running` (a capacity check at 40 %), `tools-done` (a finished
+    /// one) or `settings` (the panel with the history of earlier flashes). Anything else leaves the start
+    /// screen.
     pub fn apply_demo_scene(&mut self, scene: Option<&str>) {
         let Some(scene) = scene else { return };
         let image_path = std::env::var("FLASHKRAFT_DEMO_IMAGE")
@@ -280,13 +285,120 @@ impl FlashKraft {
             .collect();
         if !matches!(
             scene,
-            "ready" | "drives" | "batch" | "flashing" | "complete"
+            "ready"
+                | "drives"
+                | "batch"
+                | "confirm"
+                | "flashing"
+                | "complete"
+                | "url"
+                | "tools"
+                | "tools-review"
+                | "tools-running"
+                | "tools-done"
+                | "settings"
         ) {
             return;
         }
         self.selected_image = Some(image);
         self.available_drives = drives;
         match scene {
+            "url" => {
+                self.selected_image = None;
+                self.url_input =
+                    "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-12.iso"
+                        .into();
+            }
+            "settings" => {
+                self.selected_image = None;
+                let now = flashkraft_core::now_unix();
+                let entry = |image: &str, drive: &str, size_mb: f64, ago: u64| {
+                    flashkraft_core::FlashHistoryEntry {
+                        image_path: image.into(),
+                        drive_label: drive.into(),
+                        size_mb,
+                        completed_at_unix: now.saturating_sub(ago),
+                    }
+                };
+                self.history = vec![
+                    entry(
+                        "/home/me/isos/debian-12.iso",
+                        "SanDisk Ultra (29.8 GB)",
+                        700.0,
+                        600,
+                    ),
+                    entry(
+                        "/home/me/isos/debian-12.iso",
+                        "Kingston DataTraveler (14.6 GB)",
+                        700.0,
+                        600,
+                    ),
+                    entry(
+                        "/home/me/isos/raspios.img.xz",
+                        "Samsung BAR Plus (59.6 GB)",
+                        4200.0,
+                        7_200,
+                    ),
+                    entry(
+                        "/home/me/isos/ubuntu-24.04.iso",
+                        "SanDisk Ultra (29.8 GB)",
+                        6100.0,
+                        172_800,
+                    ),
+                ];
+                self.show_settings = true;
+            }
+            "tools" | "tools-review" | "tools-running" | "tools-done" => {
+                use crate::core::tools::{ToolKind, ToolsUi};
+                use flashkraft_core::drive_tools::{ToolRequest, ToolState, ToolUpdate};
+                self.selected_image = None;
+                let mut tools = ToolsUi {
+                    drive: usb.first().map(|d| d.device_path.clone()),
+                    ..ToolsUi::default()
+                };
+                match scene {
+                    "tools" | "tools-review" => {
+                        tools.kind = ToolKind::Format;
+                        tools.label = "DATA".into();
+                        if scene == "tools-review" {
+                            tools.review(&self.available_drives);
+                        }
+                    }
+                    _ => {
+                        let request = ToolRequest::Check {
+                            device: usb
+                                .first()
+                                .map(|d| d.device_path.clone())
+                                .unwrap_or_default(),
+                            full: false,
+                        };
+                        let mut run = ToolState::new(&request);
+                        run.apply(&ToolUpdate::Stage(
+                            "Writing and reading back samples".into(),
+                        ));
+                        if scene == "tools-running" {
+                            run.apply(&ToolUpdate::Progress {
+                                fraction: 0.4,
+                                speed_mb_s: 38.5,
+                            });
+                        } else {
+                            run.apply(&ToolUpdate::Done(
+                                "/dev/sdb: genuine — samples across the drive came back as \
+                                 written (29.8 GiB). The drive is now blank: format or flash it."
+                                    .into(),
+                            ));
+                        }
+                        // Not `running`: the picture must not start a tool.
+                        tools.run = Some(run);
+                    }
+                }
+                self.tools = Some(tools);
+            }
+            "confirm" => {
+                // The confirmation is only ever shown for something that may run.
+                self.marked_targets = usb;
+                self.confirm_open = true;
+            }
             "ready" => self.selected_target = usb.first().cloned(),
             "drives" => self.device_selection_open = true,
             "batch" => {
@@ -693,6 +805,51 @@ mod scene_tests {
         s.apply_demo_scene(None);
         s.apply_demo_scene(Some("nonsense"));
         assert!(s.selected_image.is_none() && s.marked_targets.is_empty());
+    }
+
+    #[test]
+    fn the_new_scenes_show_what_their_names_say() {
+        let confirm = scene("confirm");
+        assert!(confirm.confirm_open && confirm.marked_targets.len() == 3);
+        assert!(confirm.is_ready_to_flash());
+        assert!(!confirm.is_flashing(), "the dialog is only the question");
+
+        let url = scene("url");
+        assert!(flashkraft_core::download::is_url(&url.url_input));
+        assert!(url.selected_image.is_none() && url.download.is_none());
+
+        let settings = scene("settings");
+        assert!(settings.show_settings && settings.history.len() >= 3);
+        assert!(
+            settings
+                .history
+                .windows(2)
+                .all(|w| w[0].completed_at_unix >= w[1].completed_at_unix)
+        );
+
+        let form = scene("tools");
+        let panel = form.tools.as_ref().unwrap();
+        assert!(panel.review.is_none() && panel.run.is_none() && panel.drive.is_some());
+        let review = scene("tools-review");
+        let panel = review.tools.as_ref().unwrap();
+        assert!(
+            panel.review.is_some(),
+            "a format, reviewed: {:?}",
+            panel.refusal
+        );
+        assert!(panel.run.is_none());
+        for name in ["tools-running", "tools-done"] {
+            let state = scene(name);
+            let panel = state.tools.as_ref().unwrap();
+            assert!(
+                panel.running.is_none(),
+                "{name}: the picture must not start a tool"
+            );
+            assert_eq!(
+                panel.run.as_ref().unwrap().is_running(),
+                name == "tools-running"
+            );
+        }
     }
 
     #[test]

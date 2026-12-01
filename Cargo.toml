@@ -51,6 +51,7 @@ reqwest      = { version = "0.12", default-features = false, features = ["json",
 
 # GUI (Iced)
 iced         = { version = "0.14.0", features = ["advanced", "canvas", "image"] }
+png          = "0.18"
 iced_fonts   = { version = "0.3.0", features = ["bootstrap"] }
 rfd          = "0.17"
 

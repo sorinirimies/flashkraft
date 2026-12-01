@@ -46,6 +46,10 @@ pub enum Message {
     /// User clicked to close the device selection view
     CloseDeviceSelection,
 
+    /// Demo screenshots: the delay is over, take the picture
+    CaptureNow,
+    /// Demo screenshots: the picture of the window
+    Captured(iced::window::Screenshot),
     /// Open or close the "Drive tools" panel
     ToggleTools,
     /// A drive was chosen in the tools panel (its device path)

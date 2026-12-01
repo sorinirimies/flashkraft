@@ -1230,6 +1230,21 @@ async fn f2_opens_the_drive_tools_from_the_first_two_screens() {
         ));
         assert_eq!(app.screen, AppScreen::Tools, "{screen:?}");
     }
+    // Ctrl+O is the same key for terminals that swallow F2.
+    let mut app = App::new();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+    );
+    assert_eq!(app.screen, AppScreen::Tools);
+    // A plain `o` is still just a letter of the path.
+    let mut app = App::new();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.screen, AppScreen::SelectImage);
+    assert_eq!(app.image_input, "o");
     // Not in the middle of a flash, and not while an image downloads.
     let mut app = App::new();
     app.screen = AppScreen::Flashing;

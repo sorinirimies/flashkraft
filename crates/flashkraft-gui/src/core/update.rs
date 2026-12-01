@@ -98,6 +98,24 @@ pub fn update(state: &mut FlashKraft, message: Message) -> Task<Message> {
             Task::none()
         }
 
+        Message::CaptureNow => iced::window::oldest()
+            .and_then(iced::window::screenshot)
+            .map(Message::Captured),
+
+        Message::Captured(shot) => {
+            if let Some(capture) = crate::core::capture::Shot::from_env()
+                && let Err(error) = crate::core::capture::save_png(
+                    &capture.path,
+                    &shot.rgba,
+                    shot.size.width,
+                    shot.size.height,
+                )
+            {
+                eprintln!("flashkraft: {error}");
+            }
+            iced::exit()
+        }
+
         Message::ToggleTools => {
             match &state.tools {
                 // A running tool keeps its panel: closing it would hide a

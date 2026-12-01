@@ -20,6 +20,7 @@
 //!   that is framework-free and lives in `flashkraft-core`.
 //! - Drive detection — also in `flashkraft-core::commands::drive_detection`.
 
+pub mod capture;
 pub mod commands;
 pub mod download_runner;
 pub mod flash_runner;

@@ -65,6 +65,12 @@ pub fn run_gui() -> iced::Result {
                     Message::UpdateCheckCompleted,
                 ));
             }
+            // Demo screenshots: take the picture of the window and leave.
+            if let Some(shot) = core::capture::Shot::from_env() {
+                tasks.push(Task::perform(core::capture::wait(shot.delay), |()| {
+                    Message::CaptureNow
+                }));
+            }
             // macOS: Dock icon and Window menu (a no-op elsewhere).
             tasks.push(window::setup());
             (initial_state, Task::batch(tasks))
