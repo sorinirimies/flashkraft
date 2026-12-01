@@ -35,10 +35,10 @@ fn find_error(events: &[FlashEvent]) -> Option<&str> {
 fn sha256_first_n_bytes(path: &str, max_bytes: u64) -> Result<String, String> {
     let (tx, _rx) = mpsc::channel();
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot open {path}: {e}"))?;
-    sha256_of_reader(
+    sha256_of_extents(
         &mut file,
         path,
-        max_bytes,
+        &[whole_image(max_bytes)],
         None,
         &tx,
         &AtomicBool::new(false),
@@ -1735,4 +1735,216 @@ fn cloning_a_drive_onto_itself_is_refused() {
     let events = drain(&rx);
     let error = find_error(&events).expect("must fail");
     assert!(error.contains("same drive"), "{error}");
+}
+
+// ── block maps ───────────────────────────────────────────────────────────
+
+const BMAP_BLOCK: usize = 4096;
+
+/// The `.bmap` text for `image` with the given block ranges mapped, with
+/// the real SHA-256 of each range.
+fn bmap_for(image: &[u8], ranges: &[(usize, usize)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut xml = format!(
+        "<bmap version=\"2.0\">\n<ImageSize> {} </ImageSize>\n<BlockSize> {BMAP_BLOCK} </BlockSize>\n\
+         <ChecksumType> sha256 </ChecksumType>\n<BlockMap>\n",
+        image.len()
+    );
+    for (first, last) in ranges {
+        let end = ((last + 1) * BMAP_BLOCK).min(image.len());
+        let sum = hex(&Sha256::digest(&image[first * BMAP_BLOCK..end]));
+        xml += &format!("<Range chksum=\"{sum}\"> {first}-{last} </Range>\n");
+    }
+    xml + "</BlockMap>\n</bmap>\n"
+}
+
+/// Flash `image_file` (named `name`) with `bmap` next to it onto a target
+/// that is `target_len` bytes of 0xEE; returns the events and the target.
+fn flash_with_bmap(
+    name: &str,
+    image_file: &[u8],
+    bmap_name: &str,
+    bmap: &str,
+    target_len: usize,
+) -> (Vec<FlashEvent>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (img, dev) = (dir.path().join(name), dir.path().join("dev.bin"));
+    std::fs::write(&img, image_file).unwrap();
+    std::fs::write(dir.path().join(bmap_name), bmap).unwrap();
+    std::fs::write(&dev, vec![0xEEu8; target_len]).unwrap();
+    let (tx, rx) = make_channel();
+    run_pipeline(
+        img.to_str().unwrap(),
+        dev.to_str().unwrap(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    (drain(&rx), std::fs::read(&dev).unwrap())
+}
+
+/// An image of 40 blocks (the last one short) and the ranges that count.
+fn sparse_image() -> (Vec<u8>, Vec<(usize, usize)>) {
+    let image = pattern(39 * BMAP_BLOCK + 1000);
+    (image, vec![(0, 2), (10, 10), (30, 39)])
+}
+
+fn is_mapped(ranges: &[(usize, usize)], byte: usize) -> bool {
+    ranges
+        .iter()
+        .any(|(first, last)| (first * BMAP_BLOCK..(last + 1) * BMAP_BLOCK).contains(&byte))
+}
+
+/// What a block map is for: mapped blocks are written, the rest of the
+/// drive is not touched.
+#[test]
+fn with_a_block_map_only_mapped_blocks_are_written() {
+    let (image, ranges) = sparse_image();
+    let (events, target) = flash_with_bmap(
+        "os.wic",
+        &image,
+        "os.wic.bmap",
+        &bmap_for(&image, &ranges),
+        image.len() + 5000,
+    );
+    assert_eq!(find_error(&events), None);
+    assert!(matches!(events.last(), Some(FlashEvent::Done)));
+
+    for (i, byte) in target.iter().enumerate() {
+        let expected = if i < image.len() && is_mapped(&ranges, i) {
+            image[i]
+        } else {
+            0xEE
+        };
+        assert_eq!(*byte, expected, "byte {i}");
+    }
+
+    // Progress and verification count the mapped bytes only.
+    let mapped = (3 + 1 + 9) as u64 * BMAP_BLOCK as u64 + 1000;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        FlashEvent::Progress { bytes_written, total_bytes, .. }
+            if *bytes_written == mapped && *total_bytes == mapped
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        FlashEvent::VerifyProgress { bytes_read, total_bytes, .. }
+            if *bytes_read == mapped && *total_bytes == mapped
+    )));
+    assert!(
+        events.iter().any(
+            |e| matches!(e, FlashEvent::Log(m) if m.contains("Using the block map os.wic.bmap"))
+        )
+    );
+}
+
+#[test]
+fn a_block_map_works_with_a_compressed_image() {
+    use std::io::Write;
+    let (image, ranges) = sparse_image();
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(&image).unwrap();
+    let packed = e.finish().unwrap();
+    // The map is named after the unpacked image.
+    let (events, target) = flash_with_bmap(
+        "os.wic.gz",
+        &packed,
+        "os.wic.bmap",
+        &bmap_for(&image, &ranges),
+        image.len(),
+    );
+    assert_eq!(find_error(&events), None);
+    for (i, byte) in target.iter().enumerate() {
+        let expected = if is_mapped(&ranges, i) {
+            image[i]
+        } else {
+            0xEE
+        };
+        assert_eq!(*byte, expected, "byte {i}");
+    }
+}
+
+#[test]
+fn an_image_that_does_not_match_its_block_map_fails_the_flash() {
+    let (image, ranges) = sparse_image();
+    let bmap = bmap_for(&image, &ranges);
+    let mut damaged = image.clone();
+    damaged[10 * BMAP_BLOCK + 7] ^= 0xff; // inside the second range
+    let (events, _) = flash_with_bmap("os.wic", &damaged, "os.wic.bmap", &bmap, image.len());
+    let error = find_error(&events).expect("must fail");
+    assert!(error.contains("does not match its block map"), "{error}");
+    assert!(!events.iter().any(|e| matches!(e, FlashEvent::Done)));
+
+    // Damage in an unmapped block is nobody's business.
+    let mut harmless = image.clone();
+    harmless[5 * BMAP_BLOCK] ^= 0xff;
+    let (events, _) = flash_with_bmap("os.wic", &harmless, "os.wic.bmap", &bmap, image.len());
+    assert_eq!(find_error(&events), None);
+}
+
+/// A map that cannot be used is ignored with a warning and the image is
+/// written whole — never a reason to fail, never a reason to skip data.
+#[test]
+fn a_block_map_that_does_not_fit_is_ignored() {
+    let (image, ranges) = sparse_image();
+    let other = pattern(image.len() + BMAP_BLOCK);
+    for (bmap, reason) in [
+        (bmap_for(&other, &ranges), "describes an image of"),
+        ("<bmap>not a map</bmap>".to_string(), "ignoring os.wic.bmap"),
+    ] {
+        let (events, target) = flash_with_bmap("os.wic", &image, "os.wic.bmap", &bmap, image.len());
+        assert_eq!(find_error(&events), None, "{reason}");
+        assert!(target == image, "{reason}: the whole image is written");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, FlashEvent::Log(m) if m.starts_with("Warning") && m.contains(reason))),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_block_map_larger_than_the_image_stream_is_an_error() {
+    // gzip does not say how long it unpacks, so the map is believed — until
+    // the stream ends before the map does.
+    use std::io::Write;
+    let (image, _) = sparse_image();
+    let longer = pattern(image.len() + 20 * BMAP_BLOCK);
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(&image).unwrap();
+    let packed = e.finish().unwrap();
+    let (events, _) = flash_with_bmap(
+        "os.wic.gz",
+        &packed,
+        "os.wic.bmap",
+        &bmap_for(&longer, &[(0, 1), (50, 59)]),
+        longer.len(),
+    );
+    let error = find_error(&events).expect("must fail");
+    assert!(error.contains("ended early"), "{error}");
+}
+
+#[test]
+fn a_mapped_write_can_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img, dev) = (dir.path().join("a.img"), dir.path().join("dev.bin"));
+    std::fs::write(&img, pattern(3 * BMAP_BLOCK)).unwrap();
+    std::fs::File::create(&dev).unwrap();
+    let mut source = ImageSource::open(&img).unwrap();
+    let mut target = prepare_target(dev.to_str().unwrap(), source.len()).unwrap();
+    let (tx, _rx) = make_channel();
+    let extents = [Extent {
+        offset: BMAP_BLOCK as u64,
+        len: BMAP_BLOCK as u64,
+        sha256: None,
+    }];
+    let error = write_mapped(
+        &mut source,
+        &mut target,
+        "dev",
+        &extents,
+        &tx,
+        &AtomicBool::new(true),
+    );
+    assert!(error.unwrap_err().contains("cancelled"));
 }

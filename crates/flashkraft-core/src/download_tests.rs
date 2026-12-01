@@ -517,3 +517,37 @@ fn cancel_interrupts_a_stalled_connection() {
         "cancel must be prompt"
     );
 }
+
+#[test]
+fn a_block_map_next_to_the_image_is_fetched_too() {
+    let server = Server::start();
+    server.put_body("/pub/core.wic.gz", &pattern(20_000));
+    let bmap = "<bmap><ImageSize>8192</ImageSize><BlockSize>4096</BlockSize>\
+                <BlockMap><Range>0</Range></BlockMap></bmap>";
+    // Named after the unpacked image, as bmaptool does.
+    server.put_body("/pub/core.wic.bmap", bmap.as_bytes());
+    let dir = tempfile::tempdir().unwrap();
+
+    let (result, messages) = run(&server.url("/pub/core.wic.gz"), dir.path());
+    let image = result.unwrap();
+    assert!(
+        messages.iter().any(|m| m.contains("block map")),
+        "{messages:?}"
+    );
+    // …where the flash pipeline looks for it.
+    let found = crate::bmap::find(&image).expect("the map is next to the image");
+    assert_eq!(std::fs::read_to_string(found).unwrap(), bmap);
+}
+
+#[test]
+fn something_that_is_not_a_block_map_is_not_stored_as_one() {
+    let server = Server::start();
+    server.put_body("/os.img", &pattern(1000));
+    server.put_body(
+        "/os.img.bmap",
+        b"<html>Not found, but with status 200</html>",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (result, _) = run(&server.url("/os.img"), dir.path());
+    assert!(crate::bmap::find(&result.unwrap()).is_none());
+}

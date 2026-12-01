@@ -348,6 +348,16 @@ async fn download_async(
         }
     }
 
+    // A block map next to the image lets the flash skip its empty blocks.
+    if crate::bmap::find(&dest).is_none()
+        && let Some((local_name, text)) = fetch_block_map(&client, url, &name).await
+    {
+        match std::fs::write(dir.join(&local_name), text) {
+            Ok(()) => say(format!("Found a block map ({local_name})")),
+            Err(e) => say(format!("Warning — could not store the block map: {e}")),
+        }
+    }
+
     match checksum::verify_image(&dest, None, cancel, |_, _| {}) {
         Ok(checksum::Verdict::Matches(_)) => say("The download matches its checksum".into()),
         Ok(checksum::Verdict::NoChecksum) => {}
@@ -528,6 +538,25 @@ async fn fetch_checksum(client: &Client, url: &str, name: &str) -> Option<(Strin
             .or_else(|| checksum::find_in_sums(&text, name))
         {
             return Some((sha256, sums_url));
+        }
+    }
+    None
+}
+
+/// The publisher's block map of the image behind `url`: the local name to
+/// store it under and its text. Only a file that parses as a block map
+/// counts — a server's "not found" page does not.
+async fn fetch_block_map(client: &Client, url: &str, name: &str) -> Option<(String, String)> {
+    let plain = without_query(url.trim()).trim_end_matches('/');
+    let (base, remote_name) = plain.rsplit_once('/')?;
+    let remote = crate::bmap::candidate_names(remote_name);
+    let local = crate::bmap::candidate_names(name);
+    for (remote_name, local_name) in remote.into_iter().zip(local) {
+        let Some(text) = fetch_small_text(client, &format!("{base}/{remote_name}")).await else {
+            continue;
+        };
+        if crate::bmap::Bmap::parse(&text).is_ok() {
+            return Some((local_name, text));
         }
     }
     None

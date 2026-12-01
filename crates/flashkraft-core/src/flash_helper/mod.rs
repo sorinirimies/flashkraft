@@ -49,6 +49,7 @@ use nix::libc;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::bmap::{Bmap, Extent};
 use crate::domain::ImageFormat;
 use crate::image_source::ImageSource;
 
@@ -344,7 +345,7 @@ fn flash_pipeline(
     #[cfg(target_os = "linux")]
     reject_partition_node(device_path)?;
 
-    let mut source = if cloning {
+    let (mut source, block_map) = if cloning {
         if same_device(image_path, device_path) {
             return Err(format!(
                 "Source and target are the same drive ({device_path})"
@@ -352,7 +353,7 @@ fn flash_pipeline(
         }
         let (device, len) = open_device_for_reading(image_path)?;
         log(tx, format!("Cloning {image_path} ({len} bytes)"));
-        ImageSource::from_device(device, len)
+        (ImageSource::from_device(device, len), None)
     } else {
         open_image(image_path, tx, &cancel)?
     };
@@ -372,19 +373,32 @@ fn flash_pipeline(
     // Open the target exactly once after unmounting. The retained handle is
     // capacity-checked and used through write, sync, partition refresh, and
     // verification so a reused path can never redirect later stages.
-    let mut target = prepare_target(device_path, source.len())?;
+    let image_len = block_map.as_ref().map(|m| m.image_size).or(source.len());
+    let mut target = prepare_target(device_path, image_len)?;
 
     // ── Step 2: Write (hashing the image as it is read) ──────────────────────
     send(tx, FlashEvent::Stage(FlashStage::Writing));
     log(
         tx,
-        match source.len() {
+        match image_len {
             Some(len) => format!("Writing {len} bytes from {image_path} → {device_path}"),
             None => format!("Writing {image_path} → {device_path}"),
         },
     );
-    let (image_hash, image_size) =
-        write_image_files(&mut source, &mut target, device_path, tx, &cancel)?;
+    // What was written, as stretches of the drive: the whole image, or —
+    // with a block map — only the blocks that hold data.
+    let (image_hash, written) = match &block_map {
+        Some(map) => {
+            let extents = map.extents();
+            let hash = write_mapped(&mut source, &mut target, device_path, &extents, tx, &cancel)?;
+            (hash, extents)
+        }
+        None => {
+            let (hash, len) =
+                write_image_files(&mut source, &mut target, device_path, tx, &cancel)?;
+            (hash, vec![whole_image(len)])
+        }
+    };
     drop(source);
 
     ensure_not_cancelled(&cancel)?;
@@ -405,14 +419,7 @@ fn flash_pipeline(
     send(tx, FlashEvent::Stage(FlashStage::Verifying));
     // Read the medium, not the copy of our own writes in the page cache.
     drop_cached_pages(&target, tx);
-    verify_target(
-        &mut target,
-        &image_hash,
-        device_path,
-        image_size,
-        tx,
-        &cancel,
-    )?;
+    verify_extents(&mut target, &image_hash, device_path, &written, tx, &cancel)?;
 
     // ── Done ─────────────────────────────────────────────────────────────────
     send(tx, FlashEvent::Done);
@@ -426,7 +433,7 @@ fn open_image(
     image_path: &str,
     tx: &mpsc::Sender<FlashEvent>,
     cancel: &AtomicBool,
-) -> Result<ImageSource, String> {
+) -> Result<(ImageSource, Option<Bmap>), String> {
     let path = Path::new(image_path);
     // Containers we cannot unpack are refused: written byte for byte they
     // "verify" and never boot.
@@ -464,7 +471,49 @@ fn open_image(
             );
         }
     }
-    Ok(source)
+    let block_map = find_block_map(path, &source, tx);
+    Ok((source, block_map))
+}
+
+/// The block map next to the image, if there is one that fits it.
+///
+/// A map that cannot be read, or that describes an image of another size,
+/// is not an error: the image is then written whole, which is always right.
+fn find_block_map(
+    image: &Path,
+    source: &ImageSource,
+    tx: &mpsc::Sender<FlashEvent>,
+) -> Option<Bmap> {
+    let path = crate::bmap::find(image)?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let map = match crate::bmap::load(&path) {
+        Ok(map) => map,
+        Err(error) => {
+            log(tx, format!("Warning — ignoring {name}: {error}"));
+            return None;
+        }
+    };
+    if let Some(len) = source.len()
+        && len != map.image_size
+    {
+        log(
+            tx,
+            format!(
+                "Warning — ignoring {name}: it describes an image of {} bytes, this one has {len}",
+                map.image_size
+            ),
+        );
+        return None;
+    }
+    log(
+        tx,
+        format!(
+            "Using the block map {name}: writing {} of {} bytes",
+            map.mapped_bytes(),
+            map.image_size
+        ),
+    );
+    Some(map)
 }
 
 /// `true` when `path` names a drive rather than a file: a device node on
@@ -1153,6 +1202,136 @@ fn write_image_files(
     Ok((hex(&hasher.finalize()), bytes_written))
 }
 
+/// Write only the given stretches of the image (a block map's mapped
+/// ranges); returns the SHA-256 of what was written, in order.
+///
+/// The image is a stream, so what lies between the stretches is read and
+/// dropped; on the drive it is skipped and stays as it was. Each stretch is
+/// checked against its checksum from the map as it goes by.
+fn write_mapped(
+    source: &mut ImageSource,
+    target: &mut Target,
+    device_path: &str,
+    extents: &[Extent],
+    tx: &mpsc::Sender<FlashEvent>,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let total: u64 = extents.iter().map(|e| e.len).sum();
+    let align = needs_sector_alignment(target);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; BLOCK_SIZE];
+
+    let mut position: u64 = 0; // in the image stream
+    let mut bytes_written: u64 = 0;
+    let mut unsynced: u64 = 0;
+    let start = Instant::now();
+    let mut last_report = Instant::now();
+    let ended_early =
+        |at: u64| format!("Image ended early: its block map expects more than {at} bytes");
+
+    for extent in extents {
+        // Unmapped blocks before this stretch: read past them.
+        let mut gap = extent.offset.saturating_sub(position);
+        while gap > 0 {
+            ensure_not_cancelled(cancel)?;
+            let wanted = gap.min(buf.len() as u64) as usize;
+            let n = read_full(source, &mut buf[..wanted])
+                .map_err(|e| format!("Read error on image: {e}"))?;
+            if n < wanted {
+                return Err(ended_early(position + n as u64));
+            }
+            gap -= n as u64;
+            position += n as u64;
+        }
+
+        target
+            .file
+            .seek(SeekFrom::Start(extent.offset))
+            .map_err(|e| format!("Cannot seek target '{device_path}': {e}"))?;
+        let mut range_hasher = extent.sha256.as_ref().map(|_| Sha256::new());
+        let mut remaining = extent.len;
+        while remaining > 0 {
+            ensure_not_cancelled(cancel)?;
+            let wanted = remaining.min(buf.len() as u64) as usize;
+            let n = read_full(source, &mut buf[..wanted])
+                .map_err(|e| format!("Read error on image: {e}"))?;
+            if n < wanted {
+                return Err(ended_early(position + n as u64));
+            }
+            hasher.update(&buf[..n]);
+            if let Some(range_hasher) = range_hasher.as_mut() {
+                range_hasher.update(&buf[..n]);
+            }
+
+            // Only the image's last block can be short of a sector.
+            let out = if align {
+                let room = target
+                    .capacity
+                    .map_or(u64::MAX, |c| c.saturating_sub(position));
+                let padded = sector_aligned_len(n, room).min(buf.len());
+                buf[n..padded].fill(0);
+                padded
+            } else {
+                n
+            };
+            target
+                .file
+                .write_all(&buf[..out])
+                .map_err(|e| format!("Write error on device: {e}"))?;
+
+            remaining -= n as u64;
+            position += n as u64;
+            bytes_written += n as u64;
+            unsynced += n as u64;
+            if unsynced >= SYNC_INTERVAL {
+                unsynced = 0;
+                if let Err(e) = target.file.sync_data()
+                    && !sync_unsupported(&e)
+                {
+                    return Err(format!("Write error on device (flush): {e}"));
+                }
+            }
+            if let Some(speed_mb_s) = should_report_progress(
+                bytes_written,
+                start,
+                &mut last_report,
+                bytes_written >= total,
+            ) {
+                send(
+                    tx,
+                    FlashEvent::Progress {
+                        bytes_written,
+                        total_bytes: total,
+                        speed_mb_s,
+                    },
+                );
+            }
+        }
+
+        if let (Some(expected), Some(range_hasher)) = (&extent.sha256, range_hasher)
+            && hex(&range_hasher.finalize()) != *expected
+        {
+            return Err(format!(
+                "The image does not match its block map at bytes {}–{}: the image is damaged, \
+                 or the map belongs to another image",
+                extent.offset,
+                extent.offset + extent.len
+            ));
+        }
+    }
+
+    log(
+        tx,
+        format!(
+            "Image write complete ({bytes_written} bytes in {} ranges)",
+            extents.len()
+        ),
+    );
+    Ok(hex(&hasher.finalize()))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1304,6 +1483,7 @@ fn drop_cached_pages(_target: &Target, _tx: &mpsc::Sender<FlashEvent>) {}
 
 /// Read `image_size` bytes back from the target and compare their SHA-256
 /// with `image_hash` (computed from the image while it was written).
+#[cfg(test)]
 fn verify_target(
     target: &mut Target,
     image_hash: &str,
@@ -1312,21 +1492,46 @@ fn verify_target(
     tx: &mpsc::Sender<FlashEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    target
-        .file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| format!("Cannot rewind target '{device_path}': {e}"))?;
+    verify_extents(
+        target,
+        image_hash,
+        device_path,
+        &[whole_image(image_size)],
+        tx,
+        cancel,
+    )
+}
 
+/// The one extent of an image written from its first byte to its last.
+fn whole_image(len: u64) -> Extent {
+    Extent {
+        offset: 0,
+        len,
+        sha256: None,
+    }
+}
+
+/// Read the written stretches back from the target and compare their
+/// SHA-256 with `image_hash` (computed from the image while it was written).
+fn verify_extents(
+    target: &mut Target,
+    image_hash: &str,
+    device_path: &str,
+    extents: &[Extent],
+    tx: &mpsc::Sender<FlashEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let total: u64 = extents.iter().map(|e| e.len).sum();
     log(
         tx,
-        format!("Reading back {image_size} bytes from device for verification"),
+        format!("Reading back {total} bytes from device for verification"),
     );
     let align = needs_sector_alignment(target);
     let room = target.capacity.unwrap_or(u64::MAX);
-    let device_hash = sha256_of_reader(
+    let device_hash = sha256_of_extents(
         &mut target.file,
         device_path,
-        image_size,
+        extents,
         align.then_some(room),
         tx,
         cancel,
@@ -1343,22 +1548,23 @@ fn verify_target(
     Ok(())
 }
 
-/// SHA-256 (lower-case hex) of the first `max_bytes` of `reader`, emitting
-/// [`FlashEvent::VerifyProgress`] at [`PROGRESS_INTERVAL`].
+/// SHA-256 (lower-case hex) of the given stretches of `reader`, in order,
+/// emitting [`FlashEvent::VerifyProgress`] at [`PROGRESS_INTERVAL`].
 ///
 /// `sector_room` is `Some(capacity)` for a raw device that must be read in
-/// whole sectors: the last read is then rounded up and only the wanted bytes
-/// are hashed.
-fn sha256_of_reader(
-    reader: &mut impl Read,
+/// whole sectors: a read that ends inside a sector is rounded up and only
+/// the wanted bytes are hashed.
+fn sha256_of_extents(
+    reader: &mut (impl Read + Seek),
     path: &str,
-    max_bytes: u64,
+    extents: &[Extent],
     sector_room: Option<u64>,
     tx: &mpsc::Sender<FlashEvent>,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
+    let total: u64 = extents.iter().map(|e| e.len).sum();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; BLOCK_SIZE];
     let mut bytes_read: u64 = 0;
@@ -1366,38 +1572,46 @@ fn sha256_of_reader(
     let start = Instant::now();
     let mut last_report = Instant::now();
 
-    while bytes_read < max_bytes {
-        ensure_not_cancelled(cancel)?;
+    for extent in extents {
+        reader
+            .seek(SeekFrom::Start(extent.offset))
+            .map_err(|e| format!("Cannot seek {path}: {e}"))?;
+        let mut done = 0u64;
+        while done < extent.len {
+            ensure_not_cancelled(cancel)?;
 
-        let wanted = (max_bytes - bytes_read).min(buf.len() as u64) as usize;
-        let request = match sector_room {
-            Some(capacity) => {
-                sector_aligned_len(wanted, capacity.saturating_sub(bytes_read)).min(buf.len())
+            let wanted = (extent.len - done).min(buf.len() as u64) as usize;
+            let request = match sector_room {
+                Some(capacity) => {
+                    let room = capacity.saturating_sub(extent.offset + done);
+                    sector_aligned_len(wanted, room).min(buf.len())
+                }
+                None => wanted,
+            };
+            let n = read_full(reader, &mut buf[..request])
+                .map_err(|e| format!("Read error while hashing {path}: {e}"))?;
+            if n < wanted {
+                return Err(format!(
+                    "Unexpected end of {path}: expected {total} bytes, read {}",
+                    bytes_read + n as u64
+                ));
             }
-            None => wanted,
-        };
-        let n = read_full(reader, &mut buf[..request])
-            .map_err(|e| format!("Read error while hashing {path}: {e}"))?;
-        if n < wanted {
-            return Err(format!(
-                "Unexpected end of {path}: expected {max_bytes} bytes, read {}",
-                bytes_read + n as u64
-            ));
-        }
-        hasher.update(&buf[..wanted]);
-        bytes_read += wanted as u64;
+            hasher.update(&buf[..wanted]);
+            done += wanted as u64;
+            bytes_read += wanted as u64;
 
-        if let Some(speed_mb_s) =
-            should_report_progress(bytes_read, start, &mut last_report, bytes_read >= max_bytes)
-        {
-            send(
-                tx,
-                FlashEvent::VerifyProgress {
-                    bytes_read,
-                    total_bytes: max_bytes,
-                    speed_mb_s,
-                },
-            );
+            if let Some(speed_mb_s) =
+                should_report_progress(bytes_read, start, &mut last_report, bytes_read >= total)
+            {
+                send(
+                    tx,
+                    FlashEvent::VerifyProgress {
+                        bytes_read,
+                        total_bytes: total,
+                        speed_mb_s,
+                    },
+                );
+            }
         }
     }
 

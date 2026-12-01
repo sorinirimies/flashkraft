@@ -109,3 +109,9 @@ name = "checksum_files"
 path = "fuzz_targets/checksum_files.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "bmap_parse"
+path = "fuzz_targets/bmap_parse.rs"
+test = false
+doc = false

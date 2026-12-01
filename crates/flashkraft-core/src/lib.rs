@@ -27,6 +27,7 @@
 pub mod utils;
 
 pub mod backup;
+pub mod bmap;
 pub mod checksum;
 pub mod commands;
 pub mod domain;
