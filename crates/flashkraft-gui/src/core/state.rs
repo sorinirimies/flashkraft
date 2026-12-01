@@ -6,9 +6,9 @@
 //!
 //! ## Hotplug
 //!
-//! [`FlashKraft::subscription`] includes a persistent USB hotplug watch
-//! powered by `watch_usb_events()` (inotify on Linux, FSEvents on macOS,
-//! ReadDirectoryChangesW on Windows — no elevated privileges required).
+//! [`FlashKraft::subscription`] includes a persistent hotplug watch powered
+//! by `watch_usb_events()` (a once-a-second look at the system's disks — no
+//! elevated privileges required).
 //! When any block device is connected or disconnected the subscription emits
 //! [`Message::UsbHotplugDetected`], which `update.rs` handles by re-running
 //! drive detection — identical to the user pressing Refresh, but automatic.
@@ -19,7 +19,6 @@
 //! Following The Elm Architecture, this module also implements the core
 //! application methods: update, view, and subscription.
 
-use crate::core::flash_runner::FlashProgress;
 use crate::core::storage::Storage;
 use crate::core::{Message, update};
 use crate::domain::{DriveInfo, ImageInfo};
@@ -58,15 +57,30 @@ pub struct FlashKraft {
     /// Current pipeline stage label (e.g. "Writing image to device…", "Verifying written data…")
     pub flash_stage: String,
 
-    /// Verification overall progress (0.0–1.0 across both image-hash and device read-back passes).
+    /// Fraction of the image written so far (0.0–1.0).
+    pub write_fraction: f32,
+
+    /// Fraction of the device read back for verification (0.0–1.0).
     /// `None` when verification has not started yet.
     pub verify_progress: Option<f32>,
 
     /// Current verification read speed in MB/s (0.0 when not verifying).
     pub verify_speed_mb_s: f32,
 
-    /// Which verification pass is active: `"image"` or `"device"`. Empty when not verifying.
-    pub verify_phase: &'static str,
+    /// The latest log line of the running flash (warnings included).
+    pub flash_log_line: String,
+
+    /// A caution about the selected image, shown before flashing
+    /// (e.g. an ISO that will not boot from USB).
+    pub image_warning: Option<String>,
+
+    /// The "erase these drives?" dialog is open.
+    pub confirm_open: bool,
+
+    /// The user asked to stop; the pipeline has not confirmed yet. The flash
+    /// stays active until it does — "cancelled" is only shown once no drive
+    /// is being written any more.
+    pub cancelling: bool,
 
     /// Error message if an error occurred
     pub error_message: Option<String>,
@@ -128,6 +142,10 @@ pub struct FlashKraft {
 
     /// Whether the Settings panel is open (overlays everything else).
     pub show_settings: bool,
+
+    /// Recent flashes of all three front-ends, newest first — read from disk
+    /// each time the Settings panel opens.
+    pub history: Vec<flashkraft_core::FlashHistoryEntry>,
 }
 
 /// State backing the dismissible "a new version is available" banner.
@@ -147,8 +165,13 @@ pub const UPDATE_BANNER_DURATION: std::time::Duration = std::time::Duration::fro
 impl FlashKraft {
     /// Create a new FlashKraft instance with default values
     pub fn new() -> Self {
-        // Try to initialize storage and load saved theme
-        let storage = Storage::new().ok();
+        // Try to initialize storage and load saved theme. Unit tests get no
+        // storage, so they never read or write the developer's own settings.
+        let storage = if cfg!(test) {
+            None
+        } else {
+            Storage::new().ok()
+        };
         let theme = storage
             .as_ref()
             .and_then(|s| s.load_theme())
@@ -177,9 +200,13 @@ impl FlashKraft {
             flash_bytes_written: 0,
             flash_speed_mb_s: 0.0,
             flash_stage: String::new(),
+            write_fraction: 0.0,
             verify_progress: None,
             verify_speed_mb_s: 0.0,
-            verify_phase: "",
+            flash_log_line: String::new(),
+            image_warning: None,
+            confirm_open: false,
+            cancelling: false,
             error_message: None,
             device_selection_open: false,
             flashing_active: false,
@@ -197,6 +224,7 @@ impl FlashKraft {
             ui_scale,
             show_about: false,
             show_settings: false,
+            history: Vec::new(),
         };
         if flashkraft_core::commands::demo::is_demo() {
             this.apply_demo_scene(std::env::var("FLASHKRAFT_SCENE").ok().as_deref());
@@ -309,6 +337,16 @@ impl FlashKraft {
         Ok(())
     }
 
+    /// The drives the next flash erases: the marked ones, or the selected
+    /// drive when nothing is marked.
+    pub fn flash_targets(&self) -> Vec<DriveInfo> {
+        if self.marked_targets.is_empty() {
+            self.selected_target.iter().cloned().collect()
+        } else {
+            self.marked_targets.clone()
+        }
+    }
+
     /// `true` when the next flash writes more than one drive.
     pub fn is_batch(&self) -> bool {
         self.marked_targets.len() > 1
@@ -339,9 +377,13 @@ impl FlashKraft {
         self.flash_bytes_written = 0;
         self.flash_speed_mb_s = 0.0;
         self.flash_stage = String::new();
+        self.write_fraction = 0.0;
         self.verify_progress = None;
         self.verify_speed_mb_s = 0.0;
-        self.verify_phase = "";
+        self.flash_log_line.clear();
+        self.image_warning = None;
+        self.confirm_open = false;
+        self.cancelling = false;
         self.error_message = None;
         self.device_selection_open = false;
         self.flashing_active = false;
@@ -361,6 +403,15 @@ impl FlashKraft {
         self.flash_cancel_token = Arc::new(AtomicBool::new(false));
         self.flash_run_id = self.flash_run_id.wrapping_add(1);
         self.flash_progress = Some(0.0);
+        self.flash_bytes_written = 0;
+        self.flash_speed_mb_s = 0.0;
+        self.flash_stage = String::new();
+        self.flash_log_line.clear();
+        self.write_fraction = 0.0;
+        self.verify_progress = None;
+        self.verify_speed_mb_s = 0.0;
+        self.confirm_open = false;
+        self.cancelling = false;
         self.batch = self.is_batch().then(|| {
             let names: Vec<String> = self.marked_targets.iter().map(|d| d.name.clone()).collect();
             flashkraft_core::MultiState::new(&names)
@@ -395,13 +446,6 @@ impl FlashKraft {
     ///
     /// A Task that may trigger async operations, or Task::none()
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        // Optionally log messages for debugging (exclude AnimationTick to avoid spam)
-        if !matches!(message, Message::AnimationTick) {
-            #[cfg(debug_assertions)]
-            println!("[DEBUG] Message: {:?}", message);
-        }
-
-        // Delegate to the update function
         update::update(self, message)
     }
 
@@ -432,65 +476,34 @@ impl FlashKraft {
 
         // ── USB hotplug — always active ───────────────────────────────────────
         //
-        // watch_usb_events() watches /sys/block via inotify on Linux, /dev via
-        // FSEvents on macOS, and a directory via ReadDirectoryChangesW on
-        // Windows.  No elevated privileges are required for any of these
-        // watches.  When the watch cannot be created (path missing or sandboxed)
-        // we simply produce no events rather than crashing.
+        // watch_usb_events() compares a snapshot of the system's disks once a
+        // second; no elevated privileges are required. If the watcher cannot
+        // be started we simply produce no events rather than crashing.
         let hotplug_sub = Subscription::run(hotplug_stream);
         subscriptions.push(hotplug_sub);
 
         // ── Flash progress ────────────────────────────────────────────────────
-        if self.flashing_active && self.batch.is_some() {
-            if let Some(image) = &self.selected_image {
-                let devices = self
-                    .marked_targets
-                    .iter()
-                    .map(|d| d.device_path.clone().into())
-                    .collect();
-                subscriptions.push(
-                    crate::core::flash_runner::multi_flash_progress(
-                        image.path.clone(),
-                        devices,
-                        self.flash_cancel_token.clone(),
-                        self.flash_run_id,
-                    )
-                    .map(Message::BatchUpdate),
-                );
-            }
-        } else if self.flashing_active
-            && let (Some(image), Some(target)) = (&self.selected_image, &self.selected_target)
+        // One stream for one drive or many; it lives until the pipeline's
+        // last word, also after a cancel request.
+        if self.flashing_active
+            && let Some(image) = &self.selected_image
         {
-            let flash_sub = crate::core::flash_runner::flash_progress(
+            let devices: Vec<std::path::PathBuf> = self
+                .flash_targets()
+                .iter()
+                .map(|d| d.device_path.clone().into())
+                .collect();
+            let updates = crate::core::flash_runner::flash_updates(
                 image.path.clone(),
-                target.device_path.clone().into(),
+                devices,
                 self.flash_cancel_token.clone(),
                 self.flash_run_id,
-            )
-            .map(|progress| match progress {
-                FlashProgress::Progress {
-                    progress,
-                    bytes_written,
-                    speed_mb_s,
-                } => Message::FlashProgressUpdate(progress, bytes_written, speed_mb_s),
-                FlashProgress::VerifyProgress {
-                    phase,
-                    overall,
-                    bytes_read,
-                    total_bytes,
-                    speed_mb_s,
-                } => Message::VerifyProgressUpdate(
-                    overall,
-                    phase,
-                    bytes_read,
-                    total_bytes,
-                    speed_mb_s,
-                ),
-                FlashProgress::Message(msg) => Message::Status(msg),
-                FlashProgress::Completed => Message::FlashCompleted(Ok(())),
-                FlashProgress::Failed(err) => Message::FlashCompleted(Err(err)),
+            );
+            subscriptions.push(if self.batch.is_some() {
+                updates.map(Message::BatchUpdate)
+            } else {
+                updates.map(crate::core::flash_runner::single_flash_message)
             });
-            subscriptions.push(flash_sub);
         }
 
         // Animation tick — always active for progress-line glow and spinner effects

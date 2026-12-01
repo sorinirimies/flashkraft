@@ -4,11 +4,11 @@
 //! information about a storage drive in the system.
 
 // ---------------------------------------------------------------------------
-// USB metadata (populated by sysfs / diskutil / wmic enumeration)
+// USB metadata (populated by the per-OS drive detection)
 // ---------------------------------------------------------------------------
 
 /// Rich metadata sourced from USB descriptors via the native OS enumeration
-/// (sysfs on Linux, `system_profiler` on macOS, wmic PNPDeviceID on Windows).
+/// (sysfs on Linux, `system_profiler` on macOS, the PNPDeviceID on Windows).
 ///
 /// Only present when the drive was detected as a USB Mass Storage device.
 /// Internal SATA / NVMe / eMMC drives will have `usb_info: None`.
@@ -145,10 +145,14 @@ impl DriveInfo {
         self.usb_info.is_some()
     }
 
-    /// Return whether two enumeration results identify the same physical USB
+    /// Return whether two enumeration results identify the same physical
     /// device. A device path alone is not stable across unplug/replug cycles,
-    /// so preserving a destructive selection requires matching USB IDs and a
-    /// non-empty serial number as well.
+    /// so keeping a destructive selection needs more:
+    ///
+    /// - a USB drive must have the same vendor and product IDs and the same,
+    ///   non-empty serial number;
+    /// - a drive without USB data (an SD card in a built-in reader) must have
+    ///   the same name and the same size.
     pub fn has_same_physical_identity(&self, other: &Self) -> bool {
         if self.device_path != other.device_path {
             return false;
@@ -156,15 +160,13 @@ impl DriveInfo {
 
         match (&self.usb_info, &other.usb_info) {
             (Some(left), Some(right)) => {
+                let serial = |info: &UsbInfo| info.serial.clone().filter(|s| !s.is_empty());
                 left.vendor_id == right.vendor_id
                     && left.product_id == right.product_id
-                    && left.serial.as_deref().filter(|serial| !serial.is_empty())
-                        == right.serial.as_deref().filter(|serial| !serial.is_empty())
-                    && left
-                        .serial
-                        .as_deref()
-                        .is_some_and(|serial| !serial.is_empty())
+                    && serial(left).is_some()
+                    && serial(left) == serial(right)
             }
+            (None, None) => self.name == other.name && self.size_bytes() == other.size_bytes(),
             _ => false,
         }
     }
@@ -291,5 +293,40 @@ mod tests {
             .with_usb_info(usb_info_fixture());
         let d2 = DriveInfo::new("A".into(), "/mnt/a".into(), 32.0, "/dev/sdb".into());
         assert_eq!(d1, d2, "usb_info must not affect equality");
+    }
+
+    #[test]
+    fn identity_of_a_drive_without_usb_data_is_path_name_and_size() {
+        let card = |name: &str, size_gb: f64, path: &str| {
+            DriveInfo::new(name.into(), path.into(), size_gb, path.into())
+        };
+        let a = card("SD card SD64G (mmcblk0)", 59.5, "/dev/mmcblk0");
+        assert!(a.has_same_physical_identity(&a.clone()));
+        assert!(!a.has_same_physical_identity(&card(
+            "SD card SD32G (mmcblk0)",
+            59.5,
+            "/dev/mmcblk0"
+        )));
+        assert!(!a.has_same_physical_identity(&card(
+            "SD card SD64G (mmcblk0)",
+            29.7,
+            "/dev/mmcblk0"
+        )));
+        assert!(!a.has_same_physical_identity(&card(
+            "SD card SD64G (mmcblk0)",
+            59.5,
+            "/dev/mmcblk1"
+        )));
+        // one side with USB data, the other without: never the same device
+        let usb = a.clone().with_usb_info(UsbInfo {
+            vendor_id: 1,
+            product_id: 2,
+            manufacturer: None,
+            product: None,
+            serial: Some("S".into()),
+            speed: None,
+        });
+        assert!(!a.has_same_physical_identity(&usb));
+        assert!(!usb.has_same_physical_identity(&a));
     }
 }

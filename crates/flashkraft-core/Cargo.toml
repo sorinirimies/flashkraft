@@ -13,7 +13,6 @@ keywords = ["imager", "disk", "usb", "iso", "flash"]
 
 [dependencies]
 nix           = { workspace = true }
-notify        = { workspace = true }
 
 # ── Async utilities ───────────────────────────────────────────────────────────
 futures       = { workspace = true }

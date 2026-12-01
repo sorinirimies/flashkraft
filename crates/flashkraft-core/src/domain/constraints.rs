@@ -57,64 +57,79 @@ pub fn is_system_drive(drive: &DriveInfo) -> bool {
     drive.is_system
 }
 
+/// The whole disk that holds `path` (`sdb` for a file on `/dev/sdb2`), read
+/// from the file's device number. `None` when the file system has no single
+/// backing disk the kernel exposes (btrfs, network and overlay mounts).
+#[cfg(target_os = "linux")]
+fn backing_disk(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dev = std::fs::metadata(path).ok()?.dev();
+    let (major, minor) = (nix::sys::stat::major(dev), nix::sys::stat::minor(dev));
+    let node = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    // A partition's directory sits inside its disk's directory.
+    let disk = if node.join("partition").exists() {
+        node.parent()?
+    } else {
+        &node
+    };
+    Some(disk.file_name()?.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn backing_disk(_path: &std::path::Path) -> Option<String> {
+    None
+}
+
 /// Check if a drive is the source drive
 ///
-/// A source drive is one that contains the image file being flashed.
+/// A source drive is one that contains the image file being flashed:
+/// writing to it would destroy the image while it is being read.
+///
+/// Two tests, either is enough: the image's (symlink-resolved) path lies
+/// under the drive's mount point, or — on Linux — the image's file system
+/// is on that disk, whichever of its partitions it is.
 pub fn is_source_drive(drive: &DriveInfo, image: Option<&ImageInfo>) -> bool {
-    if let Some(img) = image {
-        let image_path = img.path.as_path();
+    let Some(img) = image else {
+        return false;
+    };
+    let resolved = img.path.canonicalize().unwrap_or_else(|_| img.path.clone());
 
-        // `Path::starts_with` compares path components, avoiding lexical false
-        // positives such as `/media/usb2` matching `/media/usb`.
-        if !drive.mount_point.is_empty()
-            && drive.mount_point != drive.device_path
-            && image_path.starts_with(std::path::Path::new(&drive.mount_point))
-        {
-            return true;
-        }
-
-        if image_path.starts_with(std::path::Path::new(&drive.device_path)) {
-            return true;
-        }
+    // `Path::starts_with` compares path components, avoiding lexical false
+    // positives such as `/media/usb2` matching `/media/usb`.
+    let under = |dir: &str| {
+        let dir = std::path::Path::new(dir);
+        img.path.starts_with(dir) || resolved.starts_with(dir)
+    };
+    if !drive.mount_point.is_empty()
+        && drive.mount_point != drive.device_path
+        && under(&drive.mount_point)
+    {
+        return true;
     }
-    false
+    if under(&drive.device_path) {
+        return true;
+    }
+
+    let disk_name = std::path::Path::new(&drive.device_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    disk_name.is_some() && backing_disk(&resolved) == disk_name
 }
 
 /// Check if a drive is large enough for an image
 ///
 /// Returns true if the drive has sufficient space for the image,
-/// or if no image is provided (always valid).
-pub fn is_drive_large_enough(drive: &DriveInfo, image: Option<&ImageInfo>) -> bool {
-    let drive_size_gb = if drive.size_gb > 0.0 {
-        drive.size_gb
-    } else {
-        UNKNOWN_SIZE
-    };
-
-    if let Some(img) = image {
-        let image_size_gb = img.size_mb / 1024.0;
-
-        // If we don't know the drive size, assume it's not large enough
-        if drive_size_gb <= 0.0 {
-            return false;
-        }
-
-        // Drive must be at least as large as the image
-        return drive_size_gb >= image_size_gb;
-    }
-
-    // No image provided, so any drive is "large enough"
-    true
-}
-
-/// Check if a drive meets the recommended size
+/// or if no image is provided (always valid). A drive of unknown size is
+/// never large enough.
 ///
-/// Some images may specify a recommended drive size larger than
-/// the image itself (for performance or other reasons).
-pub fn is_drive_size_recommended(_drive: &DriveInfo, _image: Option<&ImageInfo>) -> bool {
-    // For now, we don't have a recommendedDriveSize field in ImageInfo
-    // So we'll just return true. This can be extended later.
-    true
+/// This is the check for the drive list. The flash itself compares the
+/// image length with the exact capacity the opened device reports.
+pub fn is_drive_large_enough(drive: &DriveInfo, image: Option<&ImageInfo>) -> bool {
+    match image {
+        Some(img) => drive.size_gb > UNKNOWN_SIZE && drive.size_bytes() >= img.size_bytes(),
+        None => true,
+    }
 }
 
 /// Check if a drive's size is considered "large"
@@ -189,13 +204,6 @@ pub fn get_drive_image_compatibility_statuses(
                 "This drive contains the source image and cannot be selected.".to_string(),
             ));
         }
-
-        // Check recommended size
-        if !is_drive_size_recommended(drive, image) {
-            statuses.push(CompatibilityStatus::warning(
-                "Drive size is smaller than recommended for optimal performance.".to_string(),
-            ));
-        }
     }
 
     statuses
@@ -234,6 +242,54 @@ pub fn mark_invalid_drives(drives: &mut [DriveInfo], image: Option<&ImageInfo>) 
             .iter()
             .any(|s| s.status_type == CompatibilityStatusType::Error);
     }
+}
+
+/// Why `drive` must not be flashed with `image`, in words for the user —
+/// the first error-level status, or `Ok` when the drive is a valid target.
+pub fn validate_flash_target(drive: &DriveInfo, image: Option<&ImageInfo>) -> Result<(), String> {
+    if is_drive_valid(drive, image) {
+        return Ok(());
+    }
+    Err(get_drive_image_compatibility_statuses(drive, image)
+        .into_iter()
+        .find(|status| status.status_type == CompatibilityStatusType::Error)
+        .map(|status| status.message)
+        .unwrap_or_else(|| format!("{} is not a safe flash target.", drive.name)))
+}
+
+/// The last check before anything is written, shared by every way a flash
+/// can start (TUI, GUI, web request, privileged helper).
+///
+/// `drives` must be a **fresh** detection made by the caller's own process:
+/// each path in `devices` has to be one of them and has to pass
+/// [`validate_flash_target`], and the image must be a format that can be
+/// written as it is. Returns the matching drives, duplicates removed, in the
+/// order given.
+pub fn validate_targets(
+    image: &ImageInfo,
+    devices: &[String],
+    drives: &[DriveInfo],
+) -> Result<Vec<DriveInfo>, String> {
+    if devices.is_empty() {
+        return Err("No drives selected.".to_string());
+    }
+    if let Some(error) = image.format().error() {
+        return Err(error);
+    }
+    let mut targets: Vec<DriveInfo> = Vec::with_capacity(devices.len());
+    for device in devices {
+        if targets.iter().any(|t| &t.device_path == device) {
+            continue;
+        }
+        let drive = drives
+            .iter()
+            .find(|d| &d.device_path == device)
+            .ok_or_else(|| format!("{device} is not a detected drive (was it unplugged?)"))?;
+        validate_flash_target(drive, Some(image))
+            .map_err(|reason| format!("{} ({device}): {reason}", drive.name))?;
+        targets.push(drive.clone());
+    }
+    Ok(targets)
 }
 
 #[cfg(test)]
@@ -364,5 +420,157 @@ mod tests {
         // Test disabled flag
         valid_drive.disabled = true;
         assert!(!is_drive_valid(&valid_drive, Some(&image)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_drive_is_found_through_a_symlink() {
+        // The "drive" is mounted at <tmp>/mnt; the image is picked through a
+        // link that lives somewhere else.
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::write(mount.join("os.img"), b"x").unwrap();
+        let link = dir.path().join("link.img");
+        std::os::unix::fs::symlink(mount.join("os.img"), &link).unwrap();
+
+        let mount = mount.canonicalize().unwrap();
+        let drive = DriveInfo::new(
+            "USB".into(),
+            mount.display().to_string(),
+            32.0,
+            "/dev/flashkraft-test-sdz".into(),
+        );
+        let image = ImageInfo {
+            path: link,
+            name: "link.img".into(),
+            size_mb: 1.0,
+        };
+        assert!(is_source_drive(&drive, Some(&image)));
+        assert!(!is_drive_valid(&drive, Some(&image)));
+
+        let elsewhere = DriveInfo::new(
+            "USB".into(),
+            "/media/flashkraft-test-other".into(),
+            32.0,
+            "/dev/flashkraft-test-sdy".into(),
+        );
+        assert!(!is_source_drive(&elsewhere, Some(&image)));
+        assert!(!is_source_drive(&drive, None));
+    }
+
+    #[test]
+    fn fit_is_decided_in_bytes() {
+        let drive = DriveInfo::new("USB".into(), "/m".into(), 1.0, "/dev/sdz".into());
+        let image = |size_mb: f64| ImageInfo {
+            path: "/nonexistent/a.img".into(),
+            name: "a.img".into(),
+            size_mb,
+        };
+        assert!(
+            is_drive_large_enough(&drive, Some(&image(1024.0))),
+            "exactly full"
+        );
+        assert!(!is_drive_large_enough(&drive, Some(&image(1024.01))));
+        let unknown = DriveInfo::new("USB".into(), "/m".into(), 0.0, "/dev/sdz".into());
+        assert!(!is_drive_large_enough(&unknown, Some(&image(1.0))));
+        assert!(is_drive_large_enough(&unknown, None));
+    }
+
+    fn usb(path: &str, size_gb: f64) -> DriveInfo {
+        DriveInfo::new(format!("USB {path}"), path.into(), size_gb, path.into())
+    }
+
+    fn real_image(dir: &std::path::Path, name: &str, content: &[u8]) -> ImageInfo {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        ImageInfo::from_path(path)
+    }
+
+    #[test]
+    fn validate_flash_target_names_the_reason() {
+        let image = ImageInfo {
+            path: "/nonexistent/a.img".into(),
+            name: "a.img".into(),
+            size_mb: 2048.0,
+        };
+        assert_eq!(
+            validate_flash_target(&usb("/dev/sdz", 8.0), Some(&image)),
+            Ok(())
+        );
+        let small = validate_flash_target(&usb("/dev/sdz", 1.0), Some(&image)).unwrap_err();
+        assert!(small.contains("too small"), "{small}");
+        let system = DriveInfo::with_constraints(
+            "Disk".into(),
+            "/".into(),
+            64.0,
+            "/dev/sdz".into(),
+            true,
+            false,
+        );
+        let err = validate_flash_target(&system, Some(&image)).unwrap_err();
+        assert!(err.contains("system drive"), "{err}");
+        let locked = DriveInfo::with_constraints(
+            "Card".into(),
+            "/m".into(),
+            64.0,
+            "/dev/sdz".into(),
+            false,
+            true,
+        );
+        assert!(
+            validate_flash_target(&locked, Some(&image))
+                .unwrap_err()
+                .contains("read-only")
+        );
+    }
+
+    #[test]
+    fn validate_targets_accepts_only_detected_valid_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = real_image(dir.path(), "a.img", &[0u8; 4096]);
+        let drives = vec![usb("/dev/sdx", 8.0), usb("/dev/sdy", 8.0)];
+        let dev = |s: &str| s.to_string();
+
+        let ok = validate_targets(
+            &image,
+            &[dev("/dev/sdy"), dev("/dev/sdx"), dev("/dev/sdy")],
+            &drives,
+        )
+        .unwrap();
+        let paths: Vec<_> = ok.iter().map(|d| d.device_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/dev/sdy", "/dev/sdx"],
+            "order kept, duplicate dropped"
+        );
+
+        assert!(
+            validate_targets(&image, &[], &drives)
+                .unwrap_err()
+                .contains("No drives")
+        );
+        let gone = validate_targets(&image, &[dev("/dev/sdq")], &drives).unwrap_err();
+        assert!(gone.contains("not a detected drive"), "{gone}");
+        // an arbitrary file is never a target, whatever the caller passes
+        let file = validate_targets(&image, &[dev("/etc/shadow")], &drives).unwrap_err();
+        assert!(file.contains("not a detected drive"), "{file}");
+
+        let mut system = usb("/dev/sdx", 8.0);
+        system.is_system = true;
+        let err = validate_targets(&image, &[dev("/dev/sdx")], &[system]).unwrap_err();
+        assert!(
+            err.contains("/dev/sdx") && err.contains("system drive"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_targets_refuses_a_packed_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = real_image(dir.path(), "a.img.gz", &[0x1f, 0x8b, 8, 0, 0, 0]);
+        let err = validate_targets(&image, &["/dev/sdx".to_string()], &[usb("/dev/sdx", 8.0)])
+            .unwrap_err();
+        assert!(err.contains("gzip"), "{err}");
     }
 }

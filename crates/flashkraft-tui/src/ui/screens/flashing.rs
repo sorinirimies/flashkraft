@@ -40,7 +40,7 @@ pub(in crate::ui) fn render_flashing(
             .constraints([
                 Constraint::Length(1),        // stage label
                 Constraint::Length(slider_h), // overall progress slider
-                Constraint::Length(7),        // verify panel (two sub-bars)
+                Constraint::Length(4),        // verify panel (read-back bar)
                 Constraint::Min(4),           // stats + log (grows with the window)
             ])
             .split(body)
@@ -94,27 +94,10 @@ pub(in crate::ui) fn render_flashing(
     frame.render_widget(slider, slider_inner);
 
     // ── Verification panel ────────────────────────────────────────────────────
-    // Shown only while the verify stage is active. Contains two sub-bars:
-    // one for the image-hash pass and one for the device read-back pass.
+    // Shown only while the verify stage is active: the device is read back
+    // and compared with the hash taken from the image while it was written.
     if is_verifying && rows[2].height > 0 {
-        let v_overall = app.verify_progress.unwrap_or(0.0);
-
-        // image pass: overall 0.0–0.5 maps to 0–100 %
-        let image_pct: f64 = if app.verify_phase == "image" {
-            (v_overall * 2.0).clamp(0.0, 1.0) as f64 * 100.0
-        } else {
-            // image pass finished
-            100.0
-        };
-
-        // device pass: overall 0.5–1.0 maps to 0–100 %
-        let device_pct: f64 = if app.verify_phase == "device" {
-            ((v_overall - 0.5) * 2.0).clamp(0.0, 1.0) as f64 * 100.0
-        } else if app.verify_phase == "image" {
-            0.0
-        } else {
-            100.0
-        };
+        let device_pct = f64::from(app.verify_progress.unwrap_or(0.0).clamp(0.0, 1.0)) * 100.0;
 
         let verify_speed_label = if app.verify_speed > 0.0 {
             format!(" {:.1} MB/s", app.verify_speed)
@@ -132,40 +115,15 @@ pub(in crate::ui) fn render_flashing(
         let verify_inner = verify_outer.inner(rows[2]);
         frame.render_widget(verify_outer, rows[2]);
 
-        // Split inner area into two rows: image bar and device bar.
-        let sub_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(2), Constraint::Length(2)])
-            .split(verify_inner);
-
-        // Image hash sub-bar
-        let img_state = SliderState::new(image_pct, 0.0, 100.0);
-        let img_label = format!(" Image hash  {image_pct:.1}% ");
-        let img_block = Block::default()
-            .title(Span::styled(img_label, Style::default().fg(pal.muted)))
-            .borders(Borders::NONE);
-        let img_inner = img_block.inner(sub_rows[0]);
-        frame.render_widget(img_block, sub_rows[0]);
-        frame.render_widget(
-            Slider::from_state(&img_state)
-                .orientation(SliderOrientation::Horizontal)
-                .show_value(false)
-                .show_handle(false)
-                .filled_symbol("\u{2500}")
-                .empty_symbol("\u{2500}")
-                .filled_color(pal.success)
-                .empty_color(pal.muted),
-            img_inner,
-        );
-
-        // Device read-back sub-bar
         let dev_state = SliderState::new(device_pct, 0.0, 100.0);
-        let dev_label = format!(" Device read  {device_pct:.1}% ");
         let dev_block = Block::default()
-            .title(Span::styled(dev_label, Style::default().fg(pal.muted)))
+            .title(Span::styled(
+                format!(" Device read-back  {device_pct:.1}% "),
+                Style::default().fg(pal.muted),
+            ))
             .borders(Borders::NONE);
-        let dev_inner = dev_block.inner(sub_rows[1]);
-        frame.render_widget(dev_block, sub_rows[1]);
+        let dev_inner = dev_block.inner(verify_inner);
+        frame.render_widget(dev_block, verify_inner);
         frame.render_widget(
             Slider::from_state(&dev_state)
                 .orientation(SliderOrientation::Horizontal)
@@ -173,7 +131,7 @@ pub(in crate::ui) fn render_flashing(
                 .show_handle(false)
                 .filled_symbol("\u{2500}")
                 .empty_symbol("\u{2500}")
-                .filled_color(pal.border)
+                .filled_color(pal.success)
                 .empty_color(pal.muted),
             dev_inner,
         );

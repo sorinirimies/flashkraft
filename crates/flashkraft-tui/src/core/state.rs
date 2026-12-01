@@ -14,7 +14,7 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use crate::domain::{CompatibilityStatusType, DriveInfo, ImageInfo, constraints};
+use crate::domain::{DriveInfo, ImageInfo, constraints, validate_flash_target};
 use tui_file_explorer::{FileExplorer, Theme};
 
 use super::storage::TuiStorage;
@@ -62,15 +62,24 @@ pub struct App {
     pub drives_loading: bool,
     /// Channel receiving the result of the async drive-detection task.
     pub drives_rx: Option<mpsc::UnboundedReceiver<Vec<DriveInfo>>>,
-    /// Channel receiving bare hotplug triggers from the filesystem watch task.
-    /// Each received value means "a block device connected or disconnected —
-    /// re-enumerate drives".  The payload is `()` because all drive data
-    /// comes from the existing sysfs / diskutil / wmic enumeration code.
+    /// Channel receiving bare hotplug triggers from the watch task. Each
+    /// received value means "a disk connected or disconnected — re-enumerate
+    /// drives". It lives as long as the application: [`App::reset`] keeps it.
     pub hotplug_rx: Option<mpsc::UnboundedReceiver<()>>,
 
     // ── Flash operation ───────────────────────────────────────────────────────
-    /// Progress 0.0–1.0.
+    /// Overall progress 0.0–1.0 (writing is the first half, verifying the
+    /// second — [`flashkraft_core::flash_helper::overall_progress`]).
     pub flash_progress: f32,
+    /// Fraction of the image written so far, 0.0–1.0.
+    pub flash_write: f32,
+    /// The user asked to stop and the pipeline has not confirmed yet. The
+    /// Flashing screen stays until it does: "cancelled" is only shown once
+    /// no drive is being written any more.
+    pub cancelling: bool,
+    /// A caution about the selected image, shown on the confirmation screen
+    /// (e.g. an ISO that will not boot from USB).
+    pub image_warning: Option<String>,
     /// Bytes written so far.
     pub flash_bytes: u64,
     /// Current write speed in MB/s.
@@ -96,12 +105,11 @@ pub struct App {
     pub flash_rx: Option<mpsc::UnboundedReceiver<FlashEvent>>,
 
     // ── Verification ──────────────────────────────────────────────────────────
-    /// Overall verification progress 0.0–1.0 across both passes (None = not yet started).
+    /// Fraction of the device read back for verification, 0.0–1.0
+    /// (None = not yet started).
     pub verify_progress: Option<f32>,
     /// Current verification read speed in MB/s.
     pub verify_speed: f32,
-    /// Active verification pass: "image", "device", or "" when not verifying.
-    pub verify_phase: &'static str,
 
     // ── Completion ────────────────────────────────────────────────────────────
     /// File/directory entries found on the USB drive after flashing.
@@ -129,8 +137,11 @@ pub struct App {
     /// The `explorer_theme_idx` that was active when the panel was opened —
     /// restored on Esc so the live preview is rolled back if cancelled.
     pub theme_panel_prev_idx: usize,
-    /// Redb-backed preference store — used to persist the active theme across restarts.
+    /// Preference store — persists the theme, last directory and history.
     pub storage: TuiStorage,
+    /// Recent flashes of all three front-ends, newest first (read once at
+    /// start and after each flash; shown on the first screen).
+    pub history: Vec<flashkraft_core::FlashHistoryEntry>,
     /// Clipboard entry for copy/cut operations inside the file explorer.
     pub file_clipboard: Option<FileClipboard>,
     /// Pending confirmation mode for destructive file operations.
@@ -235,6 +246,9 @@ impl App {
             drives_rx: None,
             hotplug_rx: None,
             flash_progress: 0.0,
+            flash_write: 0.0,
+            cancelling: false,
+            image_warning: None,
             flash_bytes: 0,
             flash_speed: 0.0,
             flash_stage: "Initialising\u{2026}".to_string(),
@@ -246,10 +260,15 @@ impl App {
             flash_rx: None,
             verify_progress: None,
             verify_speed: 0.0,
-            verify_phase: "",
             usb_contents: Vec::new(),
             contents_scroll: 0,
-            file_explorer: FileExplorer::new(start_dir, vec!["iso".into(), "img".into()]),
+            file_explorer: FileExplorer::new(
+                start_dir,
+                flashkraft_core::IMAGE_EXTENSIONS
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect(),
+            ),
             explorer_themes: (0..flashkraft_core::THEME_COUNT)
                 .map(|i| {
                     (
@@ -265,6 +284,7 @@ impl App {
             show_browse_editor: false,
             app_theme_panel_cursor: 0,
             theme_panel_prev_idx: 0,
+            history: Self::load_history(&storage),
             storage,
             file_clipboard: None,
             file_op_mode: FileOpMode::Normal,
@@ -274,6 +294,16 @@ impl App {
             should_quit: false,
             update_check_rx: None,
             update_banner: None,
+        }
+    }
+
+    /// The merged history of the TUI, GUI and web dashboard. Unit tests see
+    /// only what their own (in-memory) store holds — never the developer's.
+    fn load_history(storage: &TuiStorage) -> Vec<flashkraft_core::FlashHistoryEntry> {
+        if cfg!(test) {
+            storage.flash_history().to_vec()
+        } else {
+            flashkraft_core::settings::load_history()
         }
     }
 
@@ -301,9 +331,9 @@ impl App {
     /// This is called from the hotplug handler, from key-event refresh
     /// (`r` / `F5`), and after confirming an image path.
     pub fn start_drive_detection(&mut self) {
+        // The current list stays on screen (and keeps the marks' identity
+        // check possible) until the new one arrives.
         self.drives_loading = true;
-        self.available_drives.clear();
-        self.drive_cursor = 0;
 
         let (tx, rx) = mpsc::unbounded_channel::<Vec<crate::domain::DriveInfo>>();
         self.drives_rx = Some(rx);
@@ -372,9 +402,23 @@ impl App {
                         })
                         .cloned()
                 });
+                // Marks follow the same rule as the selection: a path that now
+                // belongs to another physical device is not flashed. A running
+                // batch keeps its targets (a refresh must not change them).
+                if self.batch.is_none() {
+                    let image = self.selected_image.as_ref();
+                    let previous = &self.available_drives;
+                    self.marked_drives.retain(|path| {
+                        let before = previous.iter().find(|d| &d.device_path == path);
+                        let after = drives.iter().find(|d| &d.device_path == path);
+                        matches!((before, after), (Some(b), Some(a))
+                            if b.has_same_physical_identity(a)
+                                && constraints::is_drive_valid(a, image))
+                    });
+                }
+                self.drive_cursor = self.drive_cursor.min(drives.len().saturating_sub(1));
                 self.available_drives = drives;
                 self.drives_loading = false;
-                self.drive_cursor = 0;
                 // Don't put the receiver back — detection is one-shot.
             }
             Err(mpsc::error::TryRecvError::Empty) => {
@@ -435,81 +479,90 @@ impl App {
 
         loop {
             match rx.try_recv() {
-                Ok(event) => self.apply_flash_event(event),
+                Ok(event) => {
+                    // A verdict ends the flash; whatever might follow it
+                    // belongs to nothing and is dropped with the channel.
+                    let verdict = flashkraft_core::flash_worker::is_terminal(&event);
+                    self.apply_flash_event(event);
+                    if verdict {
+                        break;
+                    }
+                }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     self.flash_rx = Some(rx);
                     break;
                 }
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    // Task ended — channel closed; don't put receiver back.
+                    // The worker always ends with a verdict. A channel that
+                    // closes without one must not leave the screen waiting.
+                    if self.screen == AppScreen::Flashing {
+                        let msg = if self.cancelling {
+                            flashkraft_core::flash_worker::CANCELLED_MSG
+                        } else {
+                            flashkraft_core::flash_worker::TERMINATED_MSG
+                        };
+                        self.apply_flash_event(FlashEvent::Failed(msg.to_string()));
+                    }
                     break;
                 }
             }
         }
     }
 
+    /// The overall bar from its write and verify parts; never moves back.
+    fn refresh_flash_progress(&mut self) {
+        let overall = flashkraft_core::flash_helper::overall_progress(
+            self.flash_write,
+            self.verify_progress.unwrap_or(0.0),
+        );
+        self.flash_progress = self.flash_progress.max(overall);
+    }
+
     fn apply_flash_event(&mut self, event: FlashEvent) {
+        use flashkraft_core::FlashStage;
         match event {
             FlashEvent::Progress {
                 progress,
                 bytes_written,
                 speed_mb_s,
             } => {
-                // Writing phase occupies 0–80 % of the overall progress bar.
-                // Clamp to 0.80 so the bar never jumps back when post-write
-                // stages set a stage-floor above the raw write percentage.
-                self.flash_progress = (progress * 0.80).clamp(0.0, 0.80);
+                self.flash_write = self.flash_write.max(progress.clamp(0.0, 1.0));
                 self.flash_bytes = bytes_written;
                 self.flash_speed = speed_mb_s;
+                self.refresh_flash_progress();
             }
             FlashEvent::VerifyProgress {
-                phase,
                 overall,
                 bytes_read: _,
                 total_bytes: _,
                 speed_mb_s,
             } => {
-                self.verify_progress = Some(overall);
+                let fraction = overall.clamp(0.0, 1.0);
+                self.verify_progress = Some(self.verify_progress.unwrap_or(0.0).max(fraction));
                 self.verify_speed = speed_mb_s;
-                self.verify_phase = phase;
-                // Drive the main bar through the verify window (92–100 %).
-                let bar = 0.92 + overall * 0.08;
-                if bar > self.flash_progress {
-                    self.flash_progress = bar;
-                }
+                // Verification only starts once everything is written.
+                self.flash_write = 1.0;
+                self.refresh_flash_progress();
             }
-            FlashEvent::Message(s) => {
-                // Advance the progress bar floor for post-write stages so it
-                // keeps moving rather than sitting at 80 % (or 100 % from the
-                // final write-progress event) while sync / verify are running.
-                //
-                // Stage → overall-progress floor mapping:
-                //   Unmounting  →  0 %   (pre-write housekeeping)
-                //   Writing     →  0 %   (real progress comes from Progress events)
-                //   Syncing     → 80 %   (flushing write-back caches)
-                //   Rereading   → 88 %   (kernel re-reads partition table)
-                //   Verifying   → 92 %   (SHA-256 read-back comparison)
-                //   Done        → 99 %   (pipeline Done event sets 100 %)
-                let syncing_str = flashkraft_core::FlashStage::Syncing.to_string();
-                let rereading_str = flashkraft_core::FlashStage::Rereading.to_string();
-                let verifying_str = flashkraft_core::FlashStage::Verifying.to_string();
-                let floor: f32 = if s == syncing_str {
-                    flashkraft_core::FlashStage::Syncing.progress_floor()
-                } else if s == rereading_str {
-                    flashkraft_core::FlashStage::Rereading.progress_floor()
-                } else if s == verifying_str {
-                    flashkraft_core::FlashStage::Verifying.progress_floor()
-                } else {
-                    0.0
-                };
-                // Only ever move forward — never reduce progress.
-                if floor > self.flash_progress {
-                    self.flash_progress = floor;
+            FlashEvent::Stage(stage) => {
+                // Everything after the write means the write is complete.
+                if matches!(
+                    stage,
+                    FlashStage::Syncing | FlashStage::Rereading | FlashStage::Verifying
+                ) {
+                    self.flash_write = 1.0;
+                    self.refresh_flash_progress();
                 }
-                self.flash_stage = s.clone();
-                self.push_log(s);
+                let label = stage.to_string();
+                // A stage change must not hide "Stopping…" after a cancel.
+                if !self.cancelling {
+                    self.flash_stage = label.clone();
+                }
+                self.push_log(label);
             }
+            FlashEvent::Message(line) => self.push_log(line),
             FlashEvent::Completed => {
+                self.cancelling = false;
                 self.flash_progress = 1.0;
                 self.flash_stage = "Complete!".to_string();
                 self.push_log("Flash operation completed successfully.".to_string());
@@ -529,6 +582,7 @@ impl App {
                 self.screen = AppScreen::Complete;
             }
             FlashEvent::Failed(err) => {
+                self.cancelling = false;
                 self.error_message = err;
                 self.screen = AppScreen::Error;
             }
@@ -612,6 +666,13 @@ impl App {
             return Err("Image file appears to be empty.".to_string());
         }
 
+        // A compressed file or virtual disk written as it is never boots.
+        let format = info.format();
+        if let Some(error) = format.error() {
+            return Err(error);
+        }
+        self.image_warning = format.warning().map(str::to_string);
+
         if let Some(dir) = path.parent().map(|p| p.to_path_buf()) {
             self.storage.save_last_image_dir(dir);
         }
@@ -685,6 +746,8 @@ impl App {
             validate_flash_target(d, Some(&image))?;
         }
         self.flash_progress = 0.0;
+        self.flash_write = 0.0;
+        self.cancelling = false;
         self.flash_stage = format!("Flashing {} drives…", targets.len());
         self.flash_log.clear();
         self.log_scroll = 0;
@@ -737,12 +800,33 @@ impl App {
                     self.batch_rx = Some(rx);
                     return;
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => return,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    // Closed without `Finished`: fail what has no verdict yet.
+                    let unfinished: Vec<std::path::PathBuf> = self
+                        .batch
+                        .as_ref()
+                        .map(|b| {
+                            b.targets
+                                .iter()
+                                .filter(|t| !t.is_finished())
+                                .map(|t| std::path::PathBuf::from(&t.device))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.finish_batch(flashkraft_core::MultiSummary::all_failed(
+                        &unfinished,
+                        flashkraft_core::flash_worker::TERMINATED_MSG,
+                    ));
+                    return;
+                }
             }
         }
     }
 
+    /// The end of a multi-drive flash: no drive is being written any more.
+    /// Every drive that was written is recorded, also when another failed.
     fn finish_batch(&mut self, summary: flashkraft_core::MultiSummary) {
+        let cancelled = std::mem::take(&mut self.cancelling);
         if let Some(image) = self.selected_image.clone() {
             for ok in &summary.succeeded {
                 let label = self
@@ -770,7 +854,8 @@ impl App {
                 .map(|(d, e)| format!("{d}: {e}"))
                 .collect();
             self.error_message = format!(
-                "{} of {} drives flashed. Failed — {}",
+                "{}{} of {} drives flashed. Failed — {}",
+                if cancelled { "Cancelled. " } else { "" },
                 summary.succeeded.len(),
                 summary.total(),
                 failed.join("; ")
@@ -811,15 +896,16 @@ impl App {
 
         // Reset flash state.
         self.flash_progress = 0.0;
+        self.flash_write = 0.0;
+        self.cancelling = false;
         self.flash_bytes = 0;
         self.flash_speed = 0.0;
-        self.flash_stage = "Starting…".to_string();
+        self.flash_stage = flashkraft_core::FlashStage::Starting.to_string();
         self.flash_log.clear();
         self.log_scroll = 0;
         self.cancel_token = Arc::new(AtomicBool::new(false));
         self.verify_progress = None;
         self.verify_speed = 0.0;
-        self.verify_phase = "";
 
         let (tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
         self.flash_rx = Some(rx);
@@ -838,13 +924,27 @@ impl App {
         Ok(())
     }
 
-    /// Cancel an in-progress flash operation.
+    /// Ask the running flash to stop.
+    ///
+    /// This only *requests* the stop. The Flashing screen stays, labelled
+    /// "Stopping…", until the pipeline reports that it stopped — up to that
+    /// moment a drive is still being written, and saying "cancelled" (or
+    /// letting the user start another flash) would be a lie.
     pub fn cancel_flash(&mut self) {
+        if self.cancelling {
+            return;
+        }
         self.cancel_token.store(true, Ordering::SeqCst);
-        self.batch = None;
-        self.batch_rx = None;
-        self.error_message = "Flash operation cancelled by user.".to_string();
-        self.screen = AppScreen::Error;
+        // Nothing is running (the channel is gone): there is no verdict to
+        // wait for.
+        if self.flash_rx.is_none() && self.batch_rx.is_none() {
+            self.error_message = flashkraft_core::flash_worker::CANCELLED_MSG.to_string();
+            self.screen = AppScreen::Error;
+            return;
+        }
+        self.cancelling = true;
+        self.flash_stage = "Stopping…".to_string();
+        self.push_log("Stopping — waiting for the drive to be released…".to_string());
     }
 
     // ── Log panel focus + scrolling ───────────────────────────────────
@@ -894,8 +994,19 @@ impl App {
     }
 
     /// Full reset — go back to the first screen.
+    ///
+    /// What belongs to the running application rather than to one flash is
+    /// kept: the hotplug watcher's channel (it is created once, at start —
+    /// dropping it here would silently end hotplug detection), a pending
+    /// update check and its banner.
     pub fn reset(&mut self) {
+        let hotplug_rx = self.hotplug_rx.take();
+        let update_check_rx = self.update_check_rx.take();
+        let update_banner = self.update_banner.take();
         *self = Self::new();
+        self.hotplug_rx = hotplug_rx;
+        self.update_check_rx = update_check_rx;
+        self.update_banner = update_banner;
     }
 
     /// Go back one step (where meaningful).
@@ -1143,7 +1254,9 @@ impl App {
         };
 
         // Try to find a mount point for the device (or any of its partitions).
-        let mount_point = find_mount_point(&device_path);
+        let mount_point =
+            flashkraft_core::mounts::mount_point_of(&flashkraft_core::mounts::read(), &device_path)
+                .filter(|mp| mp != "/");
 
         if let Some(mp) = mount_point {
             let root = PathBuf::from(&mp);
@@ -1191,59 +1304,6 @@ impl Default for App {
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
-
-fn validate_flash_target(drive: &DriveInfo, image: Option<&ImageInfo>) -> Result<(), String> {
-    if constraints::is_drive_valid(drive, image) {
-        return Ok(());
-    }
-
-    let message = constraints::get_drive_image_compatibility_statuses(drive, image)
-        .into_iter()
-        .find(|status| status.status_type == CompatibilityStatusType::Error)
-        .map(|status| status.message)
-        .unwrap_or_else(|| format!("{} is not a safe flash target.", drive.name));
-    Err(message)
-}
-
-/// Parse `/proc/mounts` (Linux) or `/etc/mtab` to find a mount point for the
-/// given block device or any of its partitions.
-fn find_mount_point(device_path: &str) -> Option<String> {
-    let device_base = std::path::Path::new(device_path)
-        .file_name()?
-        .to_string_lossy()
-        .to_string();
-
-    // Try /proc/mounts first (Linux), fall back to /etc/mtab.
-    let mounts_content = std::fs::read_to_string("/proc/mounts")
-        .or_else(|_| std::fs::read_to_string("/etc/mtab"))
-        .ok()?;
-
-    for line in mounts_content.lines() {
-        let mut parts = line.split_whitespace();
-        let dev = parts.next().unwrap_or("");
-        let mp = parts.next().unwrap_or("");
-
-        if mp.is_empty() || dev.is_empty() {
-            continue;
-        }
-
-        let dev_base = std::path::Path::new(dev)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // Match the device itself or any of its partitions (sdb, sdb1, sdb2…).
-        if dev_base == device_base || dev_base.starts_with(&device_base) {
-            // Skip pseudo filesystems.
-            if !mp.starts_with('/') || mp == "/" {
-                continue;
-            }
-            return Some(mp.to_string());
-        }
-    }
-
-    None
-}
 
 /// Recursively collect file/directory entries up to `max_depth` levels.
 fn collect_entries(dir: &PathBuf, depth: usize, out: &mut Vec<UsbEntry>, max_depth: usize) {
@@ -1320,1397 +1380,6 @@ fn explorer_fs_delete(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::mpsc;
-
-    // ── Update checker ───────────────────────────────────────────────────────
-
-    #[test]
-    fn should_check_for_update_true_when_never_checked() {
-        let app = App::new();
-        assert!(app.should_check_for_update());
-    }
-
-    #[test]
-    fn poll_update_check_sets_banner_when_update_available() {
-        let mut app = App::new();
-        let (tx, rx) = mpsc::unbounded_channel::<Option<String>>();
-        app.update_check_rx = Some(rx);
-        tx.send(Some("9.9.9".to_string())).unwrap();
-
-        app.poll_update_check();
-
-        let banner = app.update_banner.as_ref().expect("banner should be set");
-        assert_eq!(banner.latest_version, "9.9.9");
-        assert!(
-            app.update_check_rx.is_none(),
-            "one-shot check should not be re-armed"
-        );
-    }
-
-    #[test]
-    fn poll_update_check_leaves_banner_unset_when_up_to_date() {
-        let mut app = App::new();
-        let (tx, rx) = mpsc::unbounded_channel::<Option<String>>();
-        app.update_check_rx = Some(rx);
-        tx.send(None).unwrap();
-
-        app.poll_update_check();
-
-        assert!(app.update_banner.is_none());
-    }
-
-    #[test]
-    fn poll_update_banner_expiry_clears_stale_banner() {
-        let mut app = App::new();
-        app.update_banner = Some(UpdateBanner {
-            latest_version: "9.9.9".to_string(),
-            shown_at: std::time::Instant::now()
-                - UPDATE_BANNER_DURATION
-                - std::time::Duration::from_secs(1),
-        });
-
-        app.poll_update_banner_expiry();
-
-        assert!(app.update_banner.is_none());
-    }
-
-    #[test]
-    fn poll_update_banner_expiry_keeps_fresh_banner() {
-        let mut app = App::new();
-        app.update_banner = Some(UpdateBanner {
-            latest_version: "9.9.9".to_string(),
-            shown_at: std::time::Instant::now(),
-        });
-
-        app.poll_update_banner_expiry();
-
-        assert!(app.update_banner.is_some());
-    }
-
-    // ── Test helpers ─────────────────────────────────────────────────────────
-
-    /// Create a test drive with the given flags.
-    fn make_drive(name: &str, device: &str, system: bool, ro: bool) -> DriveInfo {
-        DriveInfo::with_constraints(
-            name.into(),
-            format!("/media/{name}"),
-            16.0,
-            device.into(),
-            system,
-            ro,
-        )
-    }
-
-    /// Create a test ImageInfo with a known size.
-    fn make_image(size_mb: f64) -> ImageInfo {
-        ImageInfo {
-            path: PathBuf::from("/tmp/test_image.img"),
-            name: "test_image.img".into(),
-            size_mb,
-        }
-    }
-
-    // ── Initial state ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_new_initial_state() {
-        let app = App::new();
-        assert_eq!(app.screen, AppScreen::SelectImage);
-        assert_eq!(app.input_mode, InputMode::Editing);
-        assert!(app.image_input.is_empty());
-        assert_eq!(app.image_cursor, 0);
-        assert!(app.available_drives.is_empty());
-        assert!(app.selected_image.is_none());
-        assert!(app.selected_drive.is_none());
-        assert!(!app.should_quit);
-        assert_eq!(app.flash_progress, 0.0);
-        assert_eq!(app.flash_bytes, 0);
-        assert_eq!(app.flash_speed, 0.0);
-        assert!(app.flash_log.is_empty());
-        assert_eq!(app.tick_count, 0);
-        assert!(app.error_message.is_empty());
-        assert!(app.usb_contents.is_empty());
-        assert_eq!(app.contents_scroll, 0);
-        assert!(!app.drives_loading);
-    }
-
-    #[test]
-    fn test_default_equals_new() {
-        let a = App::new();
-        let b = App::default();
-        // Both should be in the same initial screen
-        assert_eq!(a.screen, b.screen);
-        assert_eq!(a.input_mode, b.input_mode);
-        assert_eq!(a.image_input, b.image_input);
-    }
-
-    // ── Image text field ──────────────────────────────────────────────────────
-
-    #[test]
-    fn test_image_insert_appends_and_advances_cursor() {
-        let mut app = App::new();
-        app.image_insert('h');
-        app.image_insert('i');
-        assert_eq!(app.image_input, "hi");
-        assert_eq!(app.image_cursor, 2);
-    }
-
-    #[test]
-    fn test_image_insert_at_middle_position() {
-        let mut app = App::new();
-        for c in "abcd".chars() {
-            app.image_insert(c);
-        }
-        // Move cursor to position 2 (between 'b' and 'c')
-        app.image_cursor = 2;
-        app.image_insert('X');
-        assert_eq!(app.image_input, "abXcd");
-        assert_eq!(app.image_cursor, 3);
-    }
-
-    #[test]
-    fn test_image_insert_unicode_chars() {
-        let mut app = App::new();
-        app.image_insert('\u{2192}');
-        app.image_insert('\u{221e}');
-        assert_eq!(app.image_input, "\u{2192}\u{221e}");
-        assert_eq!(app.image_cursor, 2);
-    }
-
-    #[test]
-    fn test_image_backspace_deletes_previous_char() {
-        let mut app = App::new();
-        for c in "hello".chars() {
-            app.image_insert(c);
-        }
-        app.image_backspace();
-        assert_eq!(app.image_input, "hell");
-        assert_eq!(app.image_cursor, 4);
-    }
-
-    #[test]
-    fn test_image_backspace_at_start_is_noop() {
-        let mut app = App::new();
-        app.image_insert('a');
-        app.image_cursor = 0;
-        app.image_backspace();
-        // Nothing deleted, cursor stays at 0
-        assert_eq!(app.image_input, "a");
-        assert_eq!(app.image_cursor, 0);
-    }
-
-    #[test]
-    fn test_image_backspace_empty_string_is_noop() {
-        let mut app = App::new();
-        app.image_backspace(); // should not panic
-        assert!(app.image_input.is_empty());
-        assert_eq!(app.image_cursor, 0);
-    }
-
-    #[test]
-    fn test_image_cursor_left_clamps_at_zero() {
-        let mut app = App::new();
-        app.image_cursor_left(); // already 0 — no-op
-        assert_eq!(app.image_cursor, 0);
-    }
-
-    #[test]
-    fn test_image_cursor_left_decrements() {
-        let mut app = App::new();
-        for c in "abc".chars() {
-            app.image_insert(c);
-        }
-        app.image_cursor_left();
-        assert_eq!(app.image_cursor, 2);
-    }
-
-    #[test]
-    fn test_image_cursor_right_clamps_at_end() {
-        let mut app = App::new();
-        for c in "abc".chars() {
-            app.image_insert(c);
-        }
-        // Cursor is already at end (3)
-        app.image_cursor_right();
-        assert_eq!(app.image_cursor, 3);
-    }
-
-    #[test]
-    fn test_image_cursor_right_increments() {
-        let mut app = App::new();
-        for c in "abc".chars() {
-            app.image_insert(c);
-        }
-        app.image_cursor = 0;
-        app.image_cursor_right();
-        assert_eq!(app.image_cursor, 1);
-    }
-
-    #[test]
-    fn test_image_cursor_full_left_right_round_trip() {
-        let mut app = App::new();
-        let text = "/home/user/ubuntu.iso";
-        for c in text.chars() {
-            app.image_insert(c);
-        }
-        let end = text.chars().count();
-        assert_eq!(app.image_cursor, end);
-
-        // Move all the way left
-        for _ in 0..end {
-            app.image_cursor_left();
-        }
-        assert_eq!(app.image_cursor, 0);
-
-        // Move all the way right
-        for _ in 0..end {
-            app.image_cursor_right();
-        }
-        assert_eq!(app.image_cursor, end);
-    }
-
-    // ── confirm_image ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_confirm_image_nonexistent_file_returns_err() {
-        let mut app = App::new();
-        app.image_input = "/nonexistent/path/does_not_exist.iso".into();
-        let result = app.confirm_image();
-        assert!(result.is_err(), "expected Err for missing file");
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("not found") || msg.contains("Not a file") || msg.contains("File"),
-            "error should mention the file: {msg}"
-        );
-        // Screen must not have advanced
-        assert_eq!(app.screen, AppScreen::SelectImage);
-        assert!(app.selected_image.is_none());
-    }
-
-    #[test]
-    fn test_confirm_image_real_file_advances_screen() {
-        use std::io::Write;
-        let path = std::env::temp_dir().join("fk_test_confirm_image.img");
-        {
-            let mut f = std::fs::File::create(&path).expect("create temp");
-            f.write_all(&[0xABu8; 2048]).expect("write");
-        }
-
-        let mut app = App::new();
-        app.image_input = path.to_string_lossy().into();
-        let result = app.confirm_image();
-        let _ = std::fs::remove_file(&path);
-
-        assert!(
-            result.is_ok(),
-            "expected Ok for real file, got: {:?}",
-            result
-        );
-        assert_eq!(app.screen, AppScreen::SelectDrive);
-        assert_eq!(app.input_mode, InputMode::Normal);
-        let img = app.selected_image.expect("image should be set");
-        assert_eq!(img.name, "fk_test_confirm_image.img");
-        assert!(img.size_mb > 0.0);
-    }
-
-    #[test]
-    fn test_confirm_image_directory_returns_err() {
-        let mut app = App::new();
-        app.image_input = std::env::temp_dir().to_string_lossy().into();
-        let result = app.confirm_image();
-        assert!(result.is_err(), "expected Err for directory path");
-        assert_eq!(app.screen, AppScreen::SelectImage);
-    }
-
-    // ── Drive navigation ──────────────────────────────────────────────────────
-
-    #[test]
-    fn test_drive_up_clamps_at_zero() {
-        let mut app = App::new();
-        app.available_drives = vec![
-            make_drive("d0", "/dev/sdb", false, false),
-            make_drive("d1", "/dev/sdc", false, false),
-        ];
-        app.drive_cursor = 0;
-        app.drive_up(); // should clamp
-        assert_eq!(app.drive_cursor, 0);
-    }
-
-    #[test]
-    fn test_drive_down_increments() {
-        let mut app = App::new();
-        app.available_drives = vec![
-            make_drive("d0", "/dev/sdb", false, false),
-            make_drive("d1", "/dev/sdc", false, false),
-            make_drive("d2", "/dev/sdd", false, false),
-        ];
-        app.drive_down();
-        assert_eq!(app.drive_cursor, 1);
-        app.drive_down();
-        assert_eq!(app.drive_cursor, 2);
-    }
-
-    #[test]
-    fn test_drive_down_clamps_at_last() {
-        let mut app = App::new();
-        app.available_drives = vec![
-            make_drive("d0", "/dev/sdb", false, false),
-            make_drive("d1", "/dev/sdc", false, false),
-        ];
-        app.drive_cursor = 1; // already at last
-        app.drive_down();
-        assert_eq!(app.drive_cursor, 1);
-    }
-
-    #[test]
-    fn test_drive_up_decrements() {
-        let mut app = App::new();
-        app.available_drives = vec![
-            make_drive("d0", "/dev/sdb", false, false),
-            make_drive("d1", "/dev/sdc", false, false),
-        ];
-        app.drive_cursor = 1;
-        app.drive_up();
-        assert_eq!(app.drive_cursor, 0);
-    }
-
-    #[test]
-    fn test_drive_navigation_on_empty_list() {
-        let mut app = App::new();
-        app.drive_up(); // should not panic
-        app.drive_down(); // should not panic
-        assert_eq!(app.drive_cursor, 0);
-    }
-
-    // ── confirm_drive ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_confirm_drive_ok_advances_to_drive_info() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectDrive;
-        app.available_drives = vec![make_drive("usb0", "/dev/sdb", false, false)];
-        app.drive_cursor = 0;
-
-        let result = app.confirm_drive();
-        assert!(result.is_ok());
-        assert_eq!(app.screen, AppScreen::DriveInfo);
-        let drive = app.selected_drive.expect("drive should be set");
-        assert_eq!(drive.name, "usb0");
-        assert_eq!(drive.device_path, "/dev/sdb");
-    }
-
-    #[test]
-    fn test_confirm_drive_system_drive_rejected() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectDrive;
-        app.available_drives = vec![make_drive("sysdrv", "/dev/sda", true, false)];
-        app.drive_cursor = 0;
-
-        let result = app.confirm_drive();
-        assert!(result.is_err());
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("system") || msg.contains("sysdrv"),
-            "error should mention system: {msg}"
-        );
-        assert_eq!(app.screen, AppScreen::SelectDrive);
-        assert!(app.selected_drive.is_none());
-    }
-
-    #[test]
-    fn test_confirm_drive_readonly_rejected() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectDrive;
-        app.available_drives = vec![make_drive("ro_usb", "/dev/sdb", false, true)];
-        app.drive_cursor = 0;
-
-        let result = app.confirm_drive();
-        assert!(result.is_err());
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("read-only") || msg.contains("ro_usb"),
-            "error should mention read-only: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_confirm_drive_rejects_undersized_target() {
-        let mut app = App::new();
-        app.selected_image = Some(make_image(2048.0));
-        app.available_drives = vec![make_drive("tiny", "/dev/sdb", false, false)];
-        app.available_drives[0].size_gb = 1.0;
-
-        let result = app.confirm_drive();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("too small"));
-        assert!(app.selected_drive.is_none());
-    }
-
-    #[test]
-    fn test_confirm_drive_empty_list_returns_err() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectDrive;
-        // no drives
-        let result = app.confirm_drive();
-        assert!(result.is_err());
-        assert!(app.selected_drive.is_none());
-    }
-
-    #[test]
-    fn test_confirm_drive_cursor_out_of_bounds_returns_err() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectDrive;
-        app.available_drives = vec![make_drive("usb0", "/dev/sdb", false, false)];
-        app.drive_cursor = 99; // out of bounds
-
-        let result = app.confirm_drive();
-        assert!(result.is_err());
-    }
-
-    // ── Screen transitions ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_advance_to_confirm() {
-        let mut app = App::new();
-        app.screen = AppScreen::DriveInfo;
-        app.advance_to_confirm();
-        assert_eq!(app.screen, AppScreen::ConfirmFlash);
-    }
-
-    #[test]
-    fn test_go_back_confirm_flash_to_drive_info() {
-        let mut app = App::new();
-        app.screen = AppScreen::ConfirmFlash;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::DriveInfo);
-    }
-
-    #[test]
-    fn test_go_back_drive_info_to_select_drive() {
-        let mut app = App::new();
-        app.screen = AppScreen::DriveInfo;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::SelectDrive);
-    }
-
-    #[test]
-    fn test_go_back_select_drive_to_select_image_and_editing() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectDrive;
-        app.input_mode = InputMode::Normal;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::SelectImage);
-        assert_eq!(
-            app.input_mode,
-            InputMode::Editing,
-            "go_back from SelectDrive should re-enable editing mode"
-        );
-    }
-
-    #[test]
-    fn test_go_back_is_noop_from_flashing() {
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::Flashing);
-    }
-
-    #[test]
-    fn test_go_back_is_noop_from_complete() {
-        let mut app = App::new();
-        app.screen = AppScreen::Complete;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::Complete);
-    }
-
-    #[test]
-    fn test_go_back_is_noop_from_error() {
-        let mut app = App::new();
-        app.screen = AppScreen::Error;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::Error);
-    }
-
-    #[test]
-    fn test_go_back_is_noop_from_select_image() {
-        let mut app = App::new();
-        app.screen = AppScreen::SelectImage;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::SelectImage);
-    }
-
-    // ── Flash event handling ──────────────────────────────────────────────────
-
-    #[test]
-    fn test_apply_flash_event_progress_updates_fields() {
-        let mut app = App::new();
-        app.apply_flash_event(FlashEvent::Progress {
-            progress: 0.42,
-            bytes_written: 1_048_576,
-            speed_mb_s: 28.5,
-        });
-        assert!((app.flash_progress - 0.42 * 0.80).abs() < 1e-5);
-        assert_eq!(app.flash_bytes, 1_048_576);
-        assert_eq!(app.flash_speed, 28.5);
-    }
-
-    #[test]
-    fn test_apply_flash_event_progress_overwrites_previous() {
-        let mut app = App::new();
-        app.apply_flash_event(FlashEvent::Progress {
-            progress: 0.2,
-            bytes_written: 512,
-            speed_mb_s: 10.0,
-        });
-        app.apply_flash_event(FlashEvent::Progress {
-            progress: 0.7,
-            bytes_written: 2048,
-            speed_mb_s: 35.0,
-        });
-        assert!((app.flash_progress - 0.7 * 0.80).abs() < 1e-5);
-        assert_eq!(app.flash_bytes, 2048);
-        assert_eq!(app.flash_speed, 35.0);
-    }
-
-    #[test]
-    fn test_apply_flash_event_stage_sets_label_and_logs() {
-        let mut app = App::new();
-        app.apply_flash_event(FlashEvent::Message(
-            "Writing image to device\u{2026}".to_string(),
-        ));
-        assert_eq!(app.flash_stage, "Writing image to device\u{2026}");
-        assert!(
-            app.flash_log
-                .contains(&"Writing image to device\u{2026}".to_string())
-        );
-    }
-
-    #[test]
-    fn test_apply_flash_event_log_appends_to_log() {
-        let mut app = App::new();
-        app.apply_flash_event(FlashEvent::Message("SHA-256 verified \u{2713}".to_string()));
-        assert!(
-            app.flash_log
-                .contains(&"SHA-256 verified \u{2713}".to_string())
-        );
-    }
-
-    #[test]
-    fn test_apply_flash_event_multiple_logs_accumulate() {
-        let mut app = App::new();
-        for i in 0..5 {
-            app.apply_flash_event(FlashEvent::Message(format!("log {i}")));
-        }
-        assert_eq!(app.flash_log.len(), 5);
-    }
-
-    #[test]
-    fn test_apply_flash_event_completed_sets_full_progress_and_screen() {
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.flash_progress = 0.9;
-        app.apply_flash_event(FlashEvent::Completed);
-        assert_eq!(app.flash_progress, 1.0);
-        assert_eq!(app.screen, AppScreen::Complete);
-        // A completion message should have been logged
-        assert!(!app.flash_log.is_empty());
-        assert!(
-            app.flash_log
-                .iter()
-                .any(|l| l.contains("complet") || l.contains("success"))
-        );
-    }
-
-    #[test]
-    fn test_apply_flash_event_failed_sets_error_screen() {
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.apply_flash_event(FlashEvent::Failed("Write failed: I/O error".to_string()));
-        assert_eq!(app.screen, AppScreen::Error);
-        assert_eq!(app.error_message, "Write failed: I/O error");
-    }
-
-    // ── push_log capacity ─────────────────────────────────────────────────────
-
-    #[test]
-    fn test_push_log_enforces_max_capacity() {
-        let mut app = App::new();
-        // Push more than MAX_LOG (200) entries via apply_flash_event
-        for i in 0..250 {
-            app.apply_flash_event(FlashEvent::Message(format!("log line {i}")));
-        }
-        assert!(
-            app.flash_log.len() <= 200,
-            "log should be capped at 200, got {}",
-            app.flash_log.len()
-        );
-        // The most recent entry must be retained
-        assert_eq!(
-            app.flash_log.last().unwrap(),
-            "log line 249",
-            "most-recent log entry must be at the tail"
-        );
-    }
-
-    #[test]
-    fn test_push_log_exactly_at_limit_does_not_trim() {
-        let mut app = App::new();
-        for i in 0..200 {
-            app.apply_flash_event(FlashEvent::Message(format!("entry {i}")));
-        }
-        assert_eq!(app.flash_log.len(), 200);
-    }
-
-    // ── Channel polling ───────────────────────────────────────────────────────
-
-    #[test]
-    fn test_poll_drives_applies_result_and_clears_loading() {
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<DriveInfo>>();
-        let drives = vec![
-            make_drive("sdb", "/dev/sdb", false, false),
-            make_drive("sdc", "/dev/sdc", false, false),
-        ];
-        tx.send(drives).unwrap();
-
-        let mut app = App::new();
-        app.drives_loading = true;
-        app.drives_rx = Some(rx);
-
-        app.poll_drives();
-
-        assert_eq!(app.available_drives.len(), 2);
-        assert!(!app.drives_loading, "loading flag should be cleared");
-        assert_eq!(app.drive_cursor, 0, "cursor should reset");
-        assert!(
-            app.drives_rx.is_none(),
-            "one-shot channel should be consumed"
-        );
-    }
-
-    #[test]
-    fn test_poll_drives_keeps_receiver_when_channel_empty() {
-        let (_tx, rx) = mpsc::unbounded_channel::<Vec<DriveInfo>>();
-
-        let mut app = App::new();
-        app.drives_loading = true;
-        app.drives_rx = Some(rx);
-
-        app.poll_drives();
-
-        assert!(app.drives_loading, "loading should stay true");
-        assert!(app.drives_rx.is_some(), "receiver must be retained");
-    }
-
-    #[test]
-    fn test_poll_drives_disconnected_clears_loading() {
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<DriveInfo>>();
-        drop(tx);
-        let mut app = App::new();
-        app.drives_loading = true;
-        app.drives_rx = Some(rx);
-
-        app.poll_drives();
-
-        assert!(!app.drives_loading);
-        assert!(app.drives_rx.is_none());
-    }
-
-    #[test]
-    fn test_poll_drives_does_nothing_when_no_receiver() {
-        let mut app = App::new();
-        // drives_rx is None by default
-        app.poll_drives(); // should not panic
-        assert!(app.available_drives.is_empty());
-    }
-
-    #[test]
-    fn test_poll_flash_applies_progress_event() {
-        let (tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
-        tx.send(FlashEvent::Progress {
-            progress: 0.5,
-            bytes_written: 1024,
-            speed_mb_s: 22.0,
-        })
-        .unwrap();
-
-        let mut app = App::new();
-        app.flash_rx = Some(rx);
-        app.poll_flash();
-
-        assert!((app.flash_progress - 0.5 * 0.80).abs() < 1e-5);
-        assert_eq!(app.flash_bytes, 1024);
-        assert_eq!(app.flash_speed, 22.0);
-    }
-
-    #[test]
-    fn test_poll_flash_drains_multiple_events() {
-        let (tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
-        // Use a real stage string so flash_stage is set predictably, then a
-        // second Message so we can confirm both are logged.  Since every
-        // Message updates flash_stage, the last one wins.
-        let writing_str = flashkraft_core::FlashStage::Writing.to_string();
-        let second_msg = "Chunk 1 written".to_string();
-        tx.send(FlashEvent::Message(writing_str.clone())).unwrap();
-        tx.send(FlashEvent::Message(second_msg.clone())).unwrap();
-        tx.send(FlashEvent::Progress {
-            progress: 0.25,
-            bytes_written: 256,
-            speed_mb_s: 15.0,
-        })
-        .unwrap();
-
-        let mut app = App::new();
-        app.flash_rx = Some(rx);
-        app.poll_flash();
-
-        // flash_stage is set by every Message; last Message wins.
-        assert_eq!(app.flash_stage, second_msg);
-        assert!((app.flash_progress - 0.25 * 0.80).abs() < 1e-5);
-        // Both Message events are logged.
-        assert!(app.flash_log.len() >= 2);
-        assert!(app.flash_log.contains(&writing_str));
-        assert!(app.flash_log.contains(&second_msg));
-    }
-
-    #[test]
-    fn test_poll_flash_keeps_receiver_when_channel_empty() {
-        let (_tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
-
-        let mut app = App::new();
-        app.flash_rx = Some(rx);
-        app.poll_flash();
-
-        assert!(
-            app.flash_rx.is_some(),
-            "receiver must be retained while channel is open"
-        );
-    }
-
-    #[test]
-    fn test_poll_flash_drops_receiver_when_disconnected() {
-        let (tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
-        drop(tx); // close the sender
-
-        let mut app = App::new();
-        app.flash_rx = Some(rx);
-        app.poll_flash();
-
-        assert!(
-            app.flash_rx.is_none(),
-            "receiver should be dropped after disconnect"
-        );
-    }
-
-    // ── begin_flash validation ────────────────────────────────────────────────
-
-    #[test]
-    fn test_begin_flash_without_image_returns_err() {
-        let mut app = App::new();
-        app.selected_drive = Some(make_drive("usb0", "/dev/sdb", false, false));
-        let result = app.begin_flash();
-        assert!(result.is_err());
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("image"),
-            "error should mention missing image: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_begin_flash_without_drive_returns_err() {
-        let mut app = App::new();
-        app.selected_image = Some(make_image(512.0));
-        let result = app.begin_flash();
-        assert!(result.is_err());
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("drive"),
-            "error should mention missing drive: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_begin_flash_revalidates_target() {
-        let mut app = App::new();
-        app.selected_image = Some(make_image(2048.0));
-        let mut drive = make_drive("tiny", "/dev/sdb", false, false);
-        drive.size_gb = 1.0;
-        app.selected_drive = Some(drive);
-
-        let result = app.begin_flash();
-        assert!(result.is_err());
-        assert!(!matches!(app.screen, AppScreen::Flashing));
-        assert!(app.flash_rx.is_none());
-    }
-
-    #[test]
-    fn test_begin_flash_without_both_returns_err() {
-        let mut app = App::new();
-        let result = app.begin_flash();
-        assert!(result.is_err());
-    }
-
-    // ── cancel_flash ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_cancel_flash_sets_cancel_token() {
-        use std::sync::atomic::Ordering;
-
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        assert!(
-            !app.cancel_token.load(Ordering::SeqCst),
-            "cancel token must start as false"
-        );
-
-        app.cancel_flash();
-
-        assert!(
-            app.cancel_token.load(Ordering::SeqCst),
-            "cancel token must be set after cancel_flash"
-        );
-    }
-
-    #[test]
-    fn test_cancel_flash_transitions_to_error_screen() {
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.cancel_flash();
-        assert_eq!(app.screen, AppScreen::Error);
-    }
-
-    #[test]
-    fn test_cancel_flash_sets_error_message() {
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.cancel_flash();
-        assert!(!app.error_message.is_empty(), "error_message must be set");
-        assert!(
-            app.error_message.to_lowercase().contains("cancel"),
-            "error message should mention cancellation: {}",
-            app.error_message
-        );
-    }
-
-    // ── log panel focus + scrolling ──────────────────────────────────
-
-    #[test]
-    fn test_toggle_log_focus_flips_flag() {
-        let mut app = App::new();
-        assert!(!app.log_focused);
-        app.toggle_log_focus();
-        assert!(app.log_focused);
-        app.toggle_log_focus();
-        assert!(!app.log_focused);
-    }
-
-    #[test]
-    fn test_log_scroll_up_increments_and_clamps() {
-        let mut app = App::new();
-        app.flash_log = (0..10).map(|i| format!("line {i}")).collect();
-        app.log_view_height = 4;
-
-        for _ in 0..3 {
-            app.log_scroll_up();
-        }
-        assert_eq!(app.log_scroll, 3);
-
-        // Further scrolling must clamp at len - view_height (10 - 4 = 6).
-        for _ in 0..10 {
-            app.log_scroll_up();
-        }
-        assert_eq!(app.log_scroll, 6);
-    }
-
-    #[test]
-    fn test_log_scroll_down_saturates_at_zero() {
-        let mut app = App::new();
-        app.flash_log = (0..10).map(|i| format!("line {i}")).collect();
-        app.log_view_height = 4;
-        app.log_scroll_down();
-        assert_eq!(app.log_scroll, 0, "must not underflow below 0");
-    }
-
-    #[test]
-    fn test_log_scroll_page_up_and_down() {
-        let mut app = App::new();
-        app.flash_log = (0..20).map(|i| format!("line {i}")).collect();
-        app.log_view_height = 5;
-
-        app.log_scroll_page_up();
-        assert_eq!(app.log_scroll, 5);
-        app.log_scroll_page_up();
-        assert_eq!(app.log_scroll, 10);
-
-        app.log_scroll_page_down();
-        assert_eq!(app.log_scroll, 5);
-        app.log_scroll_page_down();
-        assert_eq!(app.log_scroll, 0);
-        // Further page-down must saturate at 0, not underflow.
-        app.log_scroll_page_down();
-        assert_eq!(app.log_scroll, 0);
-    }
-
-    #[test]
-    fn test_log_scroll_home_and_end() {
-        let mut app = App::new();
-        app.flash_log = (0..20).map(|i| format!("line {i}")).collect();
-        app.log_view_height = 5;
-
-        app.log_scroll_home();
-        assert_eq!(app.log_scroll, 15);
-
-        app.log_scroll_end();
-        assert_eq!(app.log_scroll, 0);
-    }
-
-    #[test]
-    fn test_log_scroll_up_noop_when_log_shorter_than_view() {
-        let mut app = App::new();
-        app.flash_log = vec!["only one line".to_string()];
-        app.log_view_height = 20;
-        app.log_scroll_up();
-        assert_eq!(
-            app.log_scroll, 0,
-            "nothing to scroll to when log fits on screen"
-        );
-    }
-
-    // ── reset ─────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_reset_returns_to_factory_defaults() {
-        let mut app = App::new();
-
-        // Dirty up the state
-        app.screen = AppScreen::Complete;
-        app.image_input = "/some/path.iso".into();
-        app.image_cursor = 5;
-        app.flash_progress = 0.8;
-        app.flash_bytes = 999_999;
-        app.flash_speed = 42.0;
-        app.flash_stage = "Done".into();
-        app.flash_log = vec!["a".into(), "b".into(), "c".into()];
-        app.tick_count = 1234;
-        app.error_message = "previous error".into();
-        app.should_quit = false;
-        app.selected_image = Some(make_image(100.0));
-        app.selected_drive = Some(make_drive("usb0", "/dev/sdb", false, false));
-
-        app.reset();
-
-        assert_eq!(app.screen, AppScreen::SelectImage);
-        assert!(app.image_input.is_empty(), "image_input must be cleared");
-        assert_eq!(app.image_cursor, 0);
-        assert_eq!(app.flash_progress, 0.0);
-        assert_eq!(app.flash_bytes, 0);
-        assert_eq!(app.flash_speed, 0.0);
-        assert!(app.flash_log.is_empty());
-        assert_eq!(app.tick_count, 0);
-        assert!(app.selected_image.is_none());
-        assert!(app.selected_drive.is_none());
-        assert!(!app.should_quit);
-    }
-
-    // ── Convenience accessors ─────────────────────────────────────────────────
-
-    #[test]
-    fn test_image_size_bytes_returns_zero_when_no_image() {
-        let app = App::new();
-        assert_eq!(app.image_size_bytes(), 0);
-    }
-
-    #[test]
-    fn test_image_size_bytes_converts_mb_to_bytes() {
-        let mut app = App::new();
-        app.selected_image = Some(make_image(512.0)); // 512 MB
-        let expected = (512.0_f64 * 1024.0 * 1024.0) as u64;
-        // Allow +/-1 for floating-point truncation
-        assert!(
-            (app.image_size_bytes() as i64 - expected as i64).abs() <= 1,
-            "expected ~{expected} bytes, got {}",
-            app.image_size_bytes()
-        );
-    }
-
-    #[test]
-    fn test_drive_size_bytes_returns_zero_when_no_drive() {
-        let app = App::new();
-        assert_eq!(app.drive_size_bytes(), 0);
-    }
-
-    #[test]
-    fn test_drive_size_bytes_converts_gb_to_bytes() {
-        let mut app = App::new();
-        app.selected_drive = Some(make_drive("usb", "/dev/sdb", false, false));
-        // make_drive uses 16.0 GB
-        let expected = (16.0_f64 * 1024.0 * 1024.0 * 1024.0) as u64;
-        assert!(
-            (app.drive_size_bytes() as i64 - expected as i64).abs() <= 1,
-            "expected ~{expected} bytes, got {}",
-            app.drive_size_bytes()
-        );
-    }
-
-    // ── USB contents scroll ───────────────────────────────────────────────────
-
-    fn make_usb_entries(n: usize) -> Vec<UsbEntry> {
-        (0..n)
-            .map(|i| UsbEntry {
-                name: format!("file_{i:02}.txt"),
-                size_bytes: (i as u64 + 1) * 512,
-                is_dir: i % 4 == 0,
-                depth: 0,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_contents_up_clamps_at_zero() {
-        let mut app = App::new();
-        app.usb_contents = make_usb_entries(5);
-        app.contents_scroll = 0;
-        app.contents_up(); // should not underflow
-        assert_eq!(app.contents_scroll, 0);
-    }
-
-    #[test]
-    fn test_contents_down_increments_scroll() {
-        let mut app = App::new();
-        app.usb_contents = make_usb_entries(5);
-        app.contents_down();
-        assert_eq!(app.contents_scroll, 1);
-        app.contents_down();
-        assert_eq!(app.contents_scroll, 2);
-    }
-
-    #[test]
-    fn test_contents_down_clamps_at_last_entry() {
-        let mut app = App::new();
-        app.usb_contents = make_usb_entries(3); // indices 0..2
-        app.contents_scroll = 2; // already at last
-        app.contents_down();
-        assert_eq!(app.contents_scroll, 2, "should clamp at len-1");
-    }
-
-    #[test]
-    fn test_contents_up_decrements_scroll() {
-        let mut app = App::new();
-        app.usb_contents = make_usb_entries(5);
-        app.contents_scroll = 3;
-        app.contents_up();
-        assert_eq!(app.contents_scroll, 2);
-    }
-
-    #[test]
-    fn test_contents_scroll_on_empty_list_is_noop() {
-        let mut app = App::new();
-        app.contents_up(); // should not panic
-        app.contents_down(); // should not panic
-        assert_eq!(app.contents_scroll, 0);
-    }
-
-    // ── poll_drives / poll_flash edge cases ───────────────────────────────────
-
-    #[test]
-    fn test_poll_flash_completed_event_via_channel() {
-        let (tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
-        tx.send(FlashEvent::Completed).unwrap();
-
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.flash_rx = Some(rx);
-        app.poll_flash();
-
-        assert_eq!(app.screen, AppScreen::Complete);
-        assert_eq!(app.flash_progress, 1.0);
-    }
-
-    #[test]
-    fn test_poll_flash_failed_event_via_channel() {
-        let (tx, rx) = mpsc::unbounded_channel::<FlashEvent>();
-        tx.send(FlashEvent::Failed("Disk full".to_string()))
-            .unwrap();
-
-        let mut app = App::new();
-        app.screen = AppScreen::Flashing;
-        app.flash_rx = Some(rx);
-        app.poll_flash();
-
-        assert_eq!(app.screen, AppScreen::Error);
-        assert_eq!(app.error_message, "Disk full");
-    }
-
-    // ── tick_count wrapping ───────────────────────────────────────────────────
-
-    #[test]
-    fn test_tick_count_wraps_on_overflow() {
-        let mut app = App::new();
-        app.tick_count = u64::MAX;
-        app.tick_count = app.tick_count.wrapping_add(1);
-        assert_eq!(app.tick_count, 0, "tick_count should wrap to 0 at u64::MAX");
-    }
-
-    // ── AppScreen & InputMode derive behaviour ────────────────────────────────
-
-    #[test]
-    fn test_app_screen_default_is_select_image() {
-        assert_eq!(AppScreen::default(), AppScreen::SelectImage);
-    }
-
-    #[test]
-    fn test_input_mode_default_is_normal() {
-        // Default for InputMode::Normal
-        assert_eq!(InputMode::default(), InputMode::Normal);
-    }
-
-    #[test]
-    fn test_app_screen_equality() {
-        assert_eq!(AppScreen::SelectImage, AppScreen::SelectImage);
-        assert_ne!(AppScreen::SelectImage, AppScreen::SelectDrive);
-        assert_ne!(AppScreen::Complete, AppScreen::Error);
-    }
-
-    // ── open_file_explorer ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_open_file_explorer_transitions_to_browse_image() {
-        let mut app = App::new();
-        app.open_file_explorer();
-        assert_eq!(app.screen, AppScreen::BrowseImage);
-    }
-
-    #[test]
-    fn test_open_file_explorer_uses_typed_dir_when_valid() {
-        let tmp = tempfile::tempdir().unwrap();
-        let iso = tmp.path().join("test.iso");
-        std::fs::write(&iso, b"x").unwrap();
-
-        let mut app = App::new();
-        app.image_input = iso.to_string_lossy().to_string();
-        app.open_file_explorer();
-
-        // The explorer should have navigated to the iso's parent directory.
-        assert_eq!(app.file_explorer.current_dir, tmp.path());
-        assert_eq!(app.screen, AppScreen::BrowseImage);
-    }
-
-    #[test]
-    fn test_open_file_explorer_uses_dir_input_directly() {
-        let tmp = tempfile::tempdir().unwrap();
-
-        let mut app = App::new();
-        app.image_input = tmp.path().to_string_lossy().to_string();
-        app.open_file_explorer();
-
-        assert_eq!(app.file_explorer.current_dir, tmp.path());
-        assert_eq!(app.screen, AppScreen::BrowseImage);
-    }
-
-    #[test]
-    fn test_open_file_explorer_falls_back_when_input_invalid() {
-        let mut app = App::new();
-        app.image_input = "/this/path/does/not/exist/at/all.iso".to_string();
-        app.open_file_explorer();
-        // Should still transition — fallback to home or cwd.
-        assert_eq!(app.screen, AppScreen::BrowseImage);
-        // The directory must actually exist.
-        assert!(app.file_explorer.current_dir.is_dir());
-    }
-
-    #[test]
-    fn test_open_file_explorer_empty_input_falls_back() {
-        let mut app = App::new();
-        app.image_input = String::new();
-        app.open_file_explorer();
-        assert_eq!(app.screen, AppScreen::BrowseImage);
-        assert!(app.file_explorer.current_dir.is_dir());
-    }
-
-    // ── apply_explorer_selection ──────────────────────────────────────────────
-
-    #[test]
-    fn test_apply_explorer_selection_populates_image_input() {
-        let mut app = App::new();
-        let path = PathBuf::from("/some/path/ubuntu.iso");
-        app.apply_explorer_selection(path.clone());
-        assert_eq!(app.image_input, "/some/path/ubuntu.iso");
-    }
-
-    #[test]
-    fn test_apply_explorer_selection_sets_cursor_to_end() {
-        let mut app = App::new();
-        let path = PathBuf::from("/some/ubuntu.iso");
-        app.apply_explorer_selection(path.clone());
-        let expected_len = path.to_string_lossy().chars().count();
-        assert_eq!(app.image_cursor, expected_len);
-    }
-
-    #[test]
-    fn test_apply_explorer_selection_returns_to_select_image() {
-        let mut app = App::new();
-        app.screen = AppScreen::BrowseImage;
-        app.apply_explorer_selection(PathBuf::from("/some/ubuntu.iso"));
-        assert_eq!(app.screen, AppScreen::SelectImage);
-    }
-
-    #[test]
-    fn test_apply_explorer_selection_sets_editing_mode() {
-        let mut app = App::new();
-        app.input_mode = InputMode::Normal;
-        app.apply_explorer_selection(PathBuf::from("/some/ubuntu.iso"));
-        assert_eq!(app.input_mode, InputMode::Editing);
-    }
-
-    #[test]
-    fn test_apply_explorer_selection_unicode_path() {
-        let mut app = App::new();
-        let path = PathBuf::from("/home/utilisateur/t\u{e9}l\u{e9}chargements/debian.iso");
-        app.apply_explorer_selection(path.clone());
-        let expected_len = path.to_string_lossy().chars().count();
-        assert_eq!(app.image_cursor, expected_len);
-        assert_eq!(app.image_input, path.to_string_lossy().as_ref());
-    }
-
-    // ── go_back from BrowseImage ──────────────────────────────────────────────
-
-    #[test]
-    fn test_go_back_browse_image_to_select_image() {
-        let mut app = App::new();
-        app.screen = AppScreen::BrowseImage;
-        app.go_back();
-        assert_eq!(app.screen, AppScreen::SelectImage);
-    }
-
-    #[test]
-    fn test_go_back_browse_image_restores_editing_mode() {
-        let mut app = App::new();
-        app.screen = AppScreen::BrowseImage;
-        app.input_mode = InputMode::Normal;
-        app.go_back();
-        assert_eq!(app.input_mode, InputMode::Editing);
-    }
-
-    // ── Multi-device flash ───────────────────────────────────────────────────
-
-    fn app_with_drives() -> App {
-        let mut app = App::new();
-        app.available_drives = vec![
-            make_drive("a", "/dev/sda", false, false),
-            make_drive("b", "/dev/sdb", false, false),
-            make_drive("sys", "/dev/sdc", true, false),
-        ];
-        app.selected_image = Some(make_image(10.0));
-        app
-    }
-
-    #[test]
-    fn toggle_mark_adds_removes_and_rejects_unsafe_drives() {
-        let mut app = app_with_drives();
-        app.drive_cursor = 0;
-        app.toggle_mark().unwrap();
-        app.drive_cursor = 1;
-        app.toggle_mark().unwrap();
-        assert_eq!(app.marked_drives, ["/dev/sda", "/dev/sdb"]);
-        app.toggle_mark().unwrap();
-        assert_eq!(app.marked_drives, ["/dev/sda"]);
-        app.drive_cursor = 2; // system drive
-        assert!(app.toggle_mark().is_err());
-        assert_eq!(app.marked_drives, ["/dev/sda"]);
-    }
-
-    #[test]
-    fn batch_targets_follow_marks_in_list_order() {
-        let mut app = app_with_drives();
-        assert!(app.batch_targets().is_empty());
-        app.selected_drive = Some(app.available_drives[1].clone());
-        assert_eq!(app.batch_targets().len(), 1);
-        assert!(!app.is_batch());
-        app.marked_drives = vec!["/dev/sdb".into(), "/dev/sda".into()];
-        let t: Vec<_> = app
-            .batch_targets()
-            .into_iter()
-            .map(|d| d.device_path)
-            .collect();
-        assert_eq!(t, ["/dev/sda", "/dev/sdb"]);
-        assert!(app.is_batch());
-    }
-
-    #[test]
-    fn confirm_drive_with_marks_selects_the_first_marked() {
-        let mut app = app_with_drives();
-        app.marked_drives = vec!["/dev/sdb".into()];
-        app.drive_cursor = 0;
-        app.confirm_drive().unwrap();
-        assert_eq!(app.selected_drive.unwrap().device_path, "/dev/sdb");
-    }
-
-    #[test]
-    fn batch_flash_runs_every_target_and_finishes() {
-        let dir = tempfile::tempdir().unwrap();
-        let img = dir.path().join("a.img");
-        std::fs::write(&img, vec![5u8; 300 * 1024]).unwrap();
-        let devs: Vec<_> = (0..2)
-            .map(|i| {
-                let p = dir.path().join(format!("d{i}"));
-                std::fs::File::create(&p).unwrap();
-                p
-            })
-            .collect();
-
-        let mut app = App::new();
-        app.available_drives = devs
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                DriveInfo::new(
-                    format!("d{i}"),
-                    "/nowhere".into(),
-                    16.0,
-                    p.display().to_string(),
-                )
-            })
-            .collect();
-        app.selected_image = Some(ImageInfo {
-            path: img.clone(),
-            name: "a.img".into(),
-            size_mb: 0.3,
-        });
-        app.marked_drives = app
-            .available_drives
-            .iter()
-            .map(|d| d.device_path.clone())
-            .collect();
-        app.selected_drive = app.available_drives.first().cloned();
-
-        app.begin_flash().unwrap();
-        assert_eq!(app.screen, AppScreen::Flashing);
-        assert_eq!(app.batch.as_ref().unwrap().targets.len(), 2);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.screen == AppScreen::Flashing && std::time::Instant::now() < deadline {
-            app.poll_batch();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(app.batch.as_ref().unwrap().is_finished());
-        // Plain files can fail only at the partition-table step; either way
-        // the screen must have left Flashing with a verdict.
-        assert!(matches!(app.screen, AppScreen::Complete | AppScreen::Error));
-    }
-
-    #[test]
-    fn cancelling_a_batch_drops_its_state() {
-        let mut app = app_with_drives();
-        app.batch = Some(flashkraft_core::MultiState::new(&["x".into()]));
-        app.cancel_flash();
-        assert!(app.batch.is_none() && app.batch_rx.is_none());
-        assert_eq!(app.screen, AppScreen::Error);
-    }
-}
+#[path = "state_tests.rs"]
+mod tests;

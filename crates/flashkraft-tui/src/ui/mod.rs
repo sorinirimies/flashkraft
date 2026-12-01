@@ -315,4 +315,216 @@ mod responsive_tests {
             let _ = draw(&mut app, *w, *h);
         }
     }
+
+    // ── screens with content ─────────────────────────────────────────────────
+
+    use crate::domain::{DriveInfo, ImageInfo};
+
+    fn usb(name: &str, path: &str, size_gb: f64) -> DriveInfo {
+        DriveInfo::new(name.into(), path.into(), size_gb, path.into()).with_usb_info(
+            flashkraft_core::domain::drive_info::UsbInfo {
+                vendor_id: 0x0781,
+                product_id: 0x5581,
+                manufacturer: Some("SanDisk".into()),
+                product: Some("Ultra".into()),
+                serial: Some(format!("S-{path}")),
+                speed: Some("SuperSpeed (5 Gbps)".into()),
+            },
+        )
+    }
+
+    /// An app with an image chosen and three drives: two sticks and a
+    /// system disk that must not be selectable.
+    fn loaded_app() -> App {
+        let mut app = App::new();
+        app.selected_image = Some(ImageInfo {
+            path: "/isos/debian-13.iso".into(),
+            name: "debian-13.iso".into(),
+            size_mb: 700.0,
+        });
+        let mut system = usb("Internal (sda)", "/dev/sda", 500.0);
+        system.is_system = true;
+        system.disabled = true;
+        app.available_drives = vec![
+            system,
+            usb("Ultra (sdb)", "/dev/sdb", 32.0),
+            usb("Cruzer (sdc)", "/dev/sdc", 16.0),
+        ];
+        app
+    }
+
+    #[test]
+    fn the_drive_list_names_every_drive_and_counts_the_marks() {
+        let mut app = loaded_app();
+        app.screen = AppScreen::SelectDrive;
+        let out = draw(&mut app, 140, 40);
+        for name in ["Internal (sda)", "Ultra (sdb)", "Cruzer (sdc)"] {
+            assert!(out.contains(name), "{name} missing:\n{out}");
+        }
+
+        app.marked_drives = vec!["/dev/sdb".into(), "/dev/sdc".into()];
+        let marked = draw(&mut app, 140, 40);
+        assert_ne!(out, marked, "marking drives changes the screen");
+        assert!(marked.contains('2'), "{marked}");
+
+        // An empty list and a list still loading both draw.
+        app.available_drives.clear();
+        let _ = draw(&mut app, 140, 40);
+        app.drives_loading = true;
+        let _ = draw(&mut app, 140, 40);
+    }
+
+    #[test]
+    fn the_confirm_screen_names_the_image_the_targets_and_the_warning() {
+        let mut app = loaded_app();
+        app.selected_drive = Some(app.available_drives[1].clone());
+        app.screen = AppScreen::ConfirmFlash;
+        let one = draw(&mut app, 140, 40);
+        assert!(
+            one.contains("debian-13.iso") && one.contains("/dev/sdb"),
+            "{one}"
+        );
+        assert!(one.contains("ERASED"));
+        assert!(!one.contains("Note:"));
+
+        app.marked_drives = vec!["/dev/sdb".into(), "/dev/sdc".into()];
+        app.image_warning = Some("This ISO has no partition table".into());
+        let two = draw(&mut app, 140, 40);
+        assert!(
+            two.contains("2 drives") && two.contains("/dev/sdc"),
+            "{two}"
+        );
+        assert!(two.contains("no partition table"), "{two}");
+    }
+
+    #[test]
+    fn the_flashing_screen_shows_stage_log_and_the_read_back_bar() {
+        let mut app = loaded_app();
+        app.selected_drive = Some(app.available_drives[1].clone());
+        app.screen = AppScreen::Flashing;
+        app.flash_stage = flashkraft_core::FlashStage::Writing.to_string();
+        app.flash_log = vec!["Unmounting /media/me/My Stick (/dev/sdb1)".into()];
+        app.flash_progress = 0.25;
+        let writing = draw(&mut app, 140, 40);
+        assert!(writing.contains("Writing image to device"), "{writing}");
+        assert!(writing.contains("My Stick"), "{writing}");
+        assert!(!writing.contains("read-back"));
+
+        app.verify_progress = Some(0.4);
+        app.verify_speed = 80.0;
+        let verifying = draw(&mut app, 140, 40);
+        assert!(verifying.contains("Device read-back  40.0%"), "{verifying}");
+
+        app.cancelling = true;
+        app.flash_stage = "Stopping…".into();
+        assert!(draw(&mut app, 140, 40).contains("Stopping"));
+    }
+
+    #[test]
+    fn the_batch_view_has_a_line_per_drive() {
+        let mut app = loaded_app();
+        app.screen = AppScreen::Flashing;
+        let mut batch =
+            flashkraft_core::MultiState::new(&["Ultra (sdb)".into(), "Cruzer (sdc)".into()]);
+        batch.apply(&flashkraft_core::MultiUpdate::Target {
+            index: 0,
+            device: "/dev/sdb".into(),
+            update: flashkraft_core::FlashUpdate::Failed("boom".into()),
+        });
+        batch.apply(&flashkraft_core::MultiUpdate::Target {
+            index: 1,
+            device: "/dev/sdc".into(),
+            update: flashkraft_core::FlashUpdate::Progress {
+                progress: 0.5,
+                bytes_written: 1,
+                speed_mb_s: 12.0,
+            },
+        });
+        app.batch = Some(batch);
+        let out = draw(&mut app, 140, 40);
+        assert!(
+            out.contains("Ultra (sdb)") && out.contains("Cruzer (sdc)"),
+            "{out}"
+        );
+        assert!(out.contains("boom"), "{out}");
+    }
+
+    #[test]
+    fn the_complete_screen_lists_what_is_on_the_drive() {
+        use crate::core::message::UsbEntry;
+        let mut app = loaded_app();
+        app.selected_drive = Some(app.available_drives[1].clone());
+        app.screen = AppScreen::Complete;
+        app.usb_contents = vec![
+            UsbEntry {
+                name: "EFI".into(),
+                size_bytes: 0,
+                is_dir: true,
+                depth: 0,
+            },
+            UsbEntry {
+                name: "bootx64.efi".into(),
+                size_bytes: 1_048_576,
+                is_dir: false,
+                depth: 1,
+            },
+        ];
+        let out = draw(&mut app, 140, 40);
+        assert!(out.contains("EFI") && out.contains("bootx64.efi"), "{out}");
+        // also at a size where the panels stack
+        let _ = draw(&mut app, 60, 24);
+    }
+
+    #[test]
+    fn the_error_screen_shows_the_message() {
+        let mut app = App::new();
+        app.screen = AppScreen::Error;
+        app.error_message = "Device '/dev/sdb' is busy".into();
+        assert!(draw(&mut app, 100, 30).contains("is busy"));
+    }
+
+    #[test]
+    fn recent_flashes_are_listed_on_the_first_screen_when_there_is_room() {
+        let mut app = App::new();
+        app.history = vec![flashkraft_core::FlashHistoryEntry {
+            image_path: "/isos/arch.iso".into(),
+            drive_label: "Ultra (32.0 GB)".into(),
+            size_mb: 900.0,
+            completed_at_unix: flashkraft_core::now_unix(),
+        }];
+        let tall = draw(&mut app, 120, 40);
+        assert!(tall.contains("Recent flashes"), "{tall}");
+        assert!(
+            tall.contains("arch.iso") && tall.contains("Ultra (32.0 GB)"),
+            "{tall}"
+        );
+        // No room: the list gives way, the input field stays.
+        let short = draw(&mut app, 120, 16);
+        assert!(!short.contains("Recent flashes"), "{short}");
+
+        app.history.clear();
+        assert!(!draw(&mut app, 120, 40).contains("Recent flashes"));
+    }
+
+    #[test]
+    fn file_operation_prompts_are_drawn_over_the_browser() {
+        use crate::core::message::{ClipOp, FileOpMode};
+        let mut app = App::new();
+        app.screen = AppScreen::BrowseImage;
+        app.file_op_mode = FileOpMode::ConfirmDelete("/tmp/old.iso".into());
+        let delete = draw(&mut app, 120, 40);
+        assert!(delete.contains("old.iso"), "{delete}");
+
+        app.file_op_mode = FileOpMode::ConfirmOverwrite {
+            src: "/tmp/a.iso".into(),
+            dst: "/tmp/b.iso".into(),
+            op: ClipOp::Copy,
+        };
+        let overwrite = draw(&mut app, 120, 40);
+        assert!(overwrite.contains("b.iso"), "{overwrite}");
+
+        app.file_op_mode = FileOpMode::Normal;
+        app.file_op_status = "Yanked: a.iso".into();
+        assert!(draw(&mut app, 120, 40).contains("Yanked"));
+    }
 }

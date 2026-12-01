@@ -23,6 +23,23 @@ fn hero_icon(icon: iced::widget::Text<'static>, tone: style::Tone) -> Element<'s
         .into()
 }
 
+/// The cancel button. Once pressed it is disabled and says so: the flash is
+/// only over when the pipeline confirms that it stopped writing.
+fn cancel_button<'a>(state: &FlashKraft, label: &'a str) -> Element<'a, Message> {
+    if state.cancelling {
+        button(text("Stopping…").size(14))
+            .padding(10)
+            .style(style::ghost_button)
+            .into()
+    } else {
+        button(text(label).size(14))
+            .on_press(Message::CancelFlash)
+            .padding(10)
+            .style(style::ghost_button)
+            .into()
+    }
+}
+
 /// Flashing progress view
 pub fn view_flashing(state: &FlashKraft) -> Element<'_, Message> {
     if let Some(batch) = &state.batch {
@@ -50,14 +67,8 @@ pub fn view_flashing(state: &FlashKraft) -> Element<'_, Message> {
     };
 
     // ── Stage label ───────────────────────────────────────────────────────────
-    let stage_label = if is_verifying {
-        match state.verify_phase {
-            "image" => "Hashing source image…".to_string(),
-            "device" => "Reading back device…".to_string(),
-            _ => "Verifying written data…".to_string(),
-        }
-    } else if state.flash_stage.is_empty() {
-        "Starting…".to_string()
+    let stage_label = if state.flash_stage.is_empty() {
+        flashkraft_core::FlashStage::Starting.to_string()
     } else {
         state.flash_stage.clone()
     };
@@ -78,20 +89,13 @@ pub fn view_flashing(state: &FlashKraft) -> Element<'_, Message> {
         } else {
             "-- MB/s".to_string()
         };
-        let v = state.verify_progress.unwrap_or(0.0);
-        let pass_label = if state.verify_phase == "image" {
-            let pct = (v * 200.0).clamp(0.0, 100.0) as u32;
-            format!("Image hash: {}%", pct)
-        } else {
-            let pct = ((v - 0.5) * 200.0).clamp(0.0, 100.0) as u32;
-            format!("Device read-back: {}%", pct)
-        };
+        let pass_label = format!(
+            "Device read-back: {}%",
+            (state.verify_progress.unwrap_or(0.0) * 100.0) as u32
+        );
         (spd, pass_label)
     } else {
-        let is_writing = progress < 0.80
-            || state.flash_stage.is_empty()
-            || state.flash_stage == "Writing image to device…"
-            || state.flash_stage == "Unmounting partitions…";
+        let is_writing = state.write_fraction < 1.0;
 
         let spd = if speed_mb_s > 0.0 {
             format!("{:.1} MB/s", speed_mb_s)
@@ -137,37 +141,12 @@ pub fn view_flashing(state: &FlashKraft) -> Element<'_, Message> {
 
     // Green verification bar — shown only during the verify stage.
     if is_verifying {
-        let v_overall = state.verify_progress.unwrap_or(0.0);
-        let image_pct = if state.verify_phase == "image" {
-            (v_overall * 200.0).clamp(0.0, 100.0) as u32
-        } else {
-            100
-        };
-        let device_pct = if state.verify_phase == "device" {
-            ((v_overall - 0.5) * 200.0).clamp(0.0, 100.0) as u32
-        } else if state.verify_phase == "image" {
-            0
-        } else {
-            100
-        };
-
-        progress_content = progress_content
-            .push(Space::new().height(4))
-            .push(
-                state
-                    .verify_animated_progress
-                    .view::<Message>()
-                    .map(|_| Message::AnimationTick),
-            )
-            .push(Space::new().height(6))
-            .push(
-                row![
-                    text(format!("✓ Image hash {}%", image_pct)).size(13),
-                    Space::new().width(24),
-                    text(format!("✓ Device read-back {}%", device_pct)).size(13),
-                ]
-                .align_y(Alignment::Center),
-            );
+        progress_content = progress_content.push(Space::new().height(4)).push(
+            state
+                .verify_animated_progress
+                .view::<Message>()
+                .map(|_| Message::AnimationTick),
+        );
     }
 
     progress_content = progress_content
@@ -180,13 +159,13 @@ pub fn view_flashing(state: &FlashKraft) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center),
         )
-        .push(Space::new().height(20))
         .push(
-            button(text("Cancel").size(14))
-                .on_press(Message::CancelFlash)
-                .padding(10)
-                .style(style::ghost_button),
-        );
+            text(state.flash_log_line.clone())
+                .size(12)
+                .style(style::muted_text),
+        )
+        .push(Space::new().height(12))
+        .push(cancel_button(state, "Cancel"));
 
     super::status_page(
         state,
@@ -268,10 +247,7 @@ fn view_batch<'a>(
         })
         .collect();
 
-    let cancel = button(text("Cancel all").size(14))
-        .on_press(Message::CancelFlash)
-        .padding(10)
-        .style(crate::ui::theme::ghost_button);
+    let cancel = cancel_button(state, "Cancel all");
 
     let content = column![
         headline,

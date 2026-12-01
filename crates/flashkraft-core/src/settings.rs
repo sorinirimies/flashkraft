@@ -1,9 +1,14 @@
-//! Read-only access to the settings files the GUI and TUI write.
+//! The settings files of the three front-ends, and what they share.
 //!
-//! The front-ends each persist `gui-settings.json` / `tui-settings.json` in
-//! the OS config directory (`…/flashkraft/`). Anything that only needs to
-//! *read* them — the web dashboard, scripts — uses this module so the shape
-//! is defined once and a corrupt or missing file degrades to defaults.
+//! Each front-end keeps its own file in the OS config directory
+//! (`…/flashkraft/`): `tui-settings.json`, `gui-settings.json` and
+//! `web-settings.json`. They stay separate because the preferences differ
+//! (the GUI has a UI scale, theme names are per toolkit), but the **flash
+//! history** in them has one shape and is read here as one merged list —
+//! [`load_history`] is what every front-end shows.
+//!
+//! A corrupt or missing file degrades to defaults; writes go through
+//! [`write_json_atomic`] so a file is never left half written.
 
 use std::path::{Path, PathBuf};
 
@@ -30,9 +35,26 @@ pub struct SharedSettings {
     pub flash_history: Vec<FlashHistoryEntry>,
 }
 
-/// `<OS config dir>/flashkraft`, if the OS has a config dir.
+/// Environment variable that replaces the settings directory (portable
+/// installs, tests, running two profiles side by side).
+pub const CONFIG_DIR_ENV: &str = "FLASHKRAFT_CONFIG_DIR";
+
+/// The directory all three front-ends keep their settings in:
+/// `$FLASHKRAFT_CONFIG_DIR` when set, else `<OS config dir>/flashkraft`.
+/// `None` when the OS has no config dir.
 pub fn config_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("flashkraft"))
+    config_dir_from(std::env::var_os(CONFIG_DIR_ENV), dirs::config_dir())
+}
+
+/// [`config_dir`] from its two inputs (pure).
+pub fn config_dir_from(
+    override_dir: Option<std::ffi::OsString>,
+    os_config_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    override_dir
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| os_config_dir.map(|d| d.join("flashkraft")))
 }
 
 /// Parse a settings document; anything unparsable yields defaults.
@@ -87,9 +109,23 @@ pub fn record_flash_in(dir: &Path, entry: FlashHistoryEntry) -> std::io::Result<
         "flash_history".into(),
         serde_json::to_value(&history).unwrap_or_default(),
     );
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&doc)?)?;
-    std::fs::rename(tmp, path)
+    write_json_atomic(&path, &doc)
+}
+
+/// Write `value` as pretty JSON to `path` so that a reader — or a crash —
+/// never sees half a file: the text goes to a sibling temp file that is then
+/// renamed over the target. The parent directory is created when missing.
+pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// [`record_flash_in`] for the real config directory.
@@ -197,5 +233,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_history_from(dir.path()).is_empty());
         assert!(saved_theme_name_from(dir.path()).is_none());
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/dir/settings.json");
+        write_json_atomic(&path, &serde_json::json!({"a": 1})).unwrap();
+        write_json_atomic(&path, &serde_json::json!({"a": 2})).unwrap();
+        let back: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back["a"], 2);
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["settings.json"]);
+    }
+
+    #[test]
+    fn atomic_write_fails_cleanly_when_the_target_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_json_atomic(&path, &1).is_err());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temp file left"
+        );
+    }
+
+    #[test]
+    fn the_config_dir_can_be_overridden() {
+        let os = Some(PathBuf::from("/home/me/.config"));
+        assert_eq!(
+            config_dir_from(None, os.clone()),
+            Some(PathBuf::from("/home/me/.config/flashkraft"))
+        );
+        assert_eq!(
+            config_dir_from(Some("/tmp/profile".into()), os.clone()),
+            Some(PathBuf::from("/tmp/profile"))
+        );
+        assert_eq!(
+            config_dir_from(Some("".into()), os),
+            Some(PathBuf::from("/home/me/.config/flashkraft")),
+            "an empty value is no override"
+        );
+        assert_eq!(config_dir_from(None, None), None);
     }
 }

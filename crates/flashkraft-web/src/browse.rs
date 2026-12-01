@@ -5,14 +5,10 @@
 //! shown, hidden entries are skipped and the call needs the same `Host` +
 //! token guards as flashing (see [`crate::flash::check_caller`]).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 
-/// Extensions offered as images (compressed ones included).
-pub const IMAGE_EXTENSIONS: &[&str] = &[
-    "iso", "img", "raw", "bin", "dmg", "wic", "vhd", "qcow2", "xz", "gz", "bz2", "zst", "zip",
-];
 /// Most entries returned for one directory.
 pub const MAX_ENTRIES: usize = 2000;
 
@@ -34,11 +30,11 @@ pub struct Listing {
     pub truncated: bool,
 }
 
+/// `true` for a name the image picker offers — the list shared with the TUI
+/// and GUI ([`flashkraft_core::IMAGE_EXTENSIONS`]). Compressed images are
+/// not on it: they are not unpacked, and the flash refuses them.
 pub fn is_image_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+    flashkraft_core::has_image_extension(name)
 }
 
 /// Where the browser opens when no path is given: `~/Downloads`, else `~`, else `/`.
@@ -124,10 +120,19 @@ mod tests {
 
     #[test]
     fn image_names_by_extension() {
-        for n in ["a.iso", "A.ISO", "x.img.xz", "d.qcow2", "z.zip"] {
+        for n in ["a.iso", "A.ISO", "x.img", "d.raw", "z.wic"] {
             assert!(is_image_name(n), "{n}");
         }
-        for n in ["a.txt", "iso", "noext", "a.iso.txt", ".iso"] {
+        for n in [
+            "a.txt",
+            "iso",
+            "noext",
+            "a.iso.txt",
+            ".iso",
+            "x.img.xz",
+            "d.qcow2",
+            "z.zip",
+        ] {
             assert!(!is_image_name(n), "{n}");
         }
     }

@@ -166,7 +166,10 @@ async fn simulate_flash(tx: mpsc::UnboundedSender<FlashEvent>) {
 
     // ── Stage 1: Preparing ────────────────────────────────────────────────────
     sleep(Duration::from_millis(400)).await;
-    send(&tx, FlashEvent::Message("Preparing…".to_string()));
+    send(
+        &tx,
+        FlashEvent::Stage(flashkraft_core::FlashStage::Unmounting),
+    );
     send(
         &tx,
         FlashEvent::Message("Opened image: ubuntu-24.04-desktop-amd64.iso (1.4 GB)".to_string()),
@@ -180,7 +183,7 @@ async fn simulate_flash(tx: mpsc::UnboundedSender<FlashEvent>) {
     sleep(Duration::from_millis(600)).await;
 
     // ── Stage 2: Writing ─────────────────────────────────────────────────────
-    send(&tx, FlashEvent::Message("Writing…".to_string()));
+    send(&tx, FlashEvent::Stage(flashkraft_core::FlashStage::Writing));
     send(
         &tx,
         FlashEvent::Message("dd: writing to /dev/sdb …".to_string()),
@@ -250,7 +253,10 @@ async fn simulate_flash(tx: mpsc::UnboundedSender<FlashEvent>) {
     }
 
     // ── Stage 3: Verifying ────────────────────────────────────────────────────
-    send(&tx, FlashEvent::Message("Verifying…".to_string()));
+    send(
+        &tx,
+        FlashEvent::Stage(flashkraft_core::FlashStage::Verifying),
+    );
     send(
         &tx,
         FlashEvent::Message("Checksumming written data…".to_string()),

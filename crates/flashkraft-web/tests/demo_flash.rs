@@ -1,0 +1,292 @@
+//! A whole flash through the real binary and its HTTP API, in demo mode:
+//! nothing is written to any device, but everything else is the code a real
+//! flash runs — command line, guards, validation against the (demo) drive
+//! list, the job manager, progress, history and cancel.
+//!
+//! The server is a child process with its own settings directory, so the
+//! test neither sees nor changes the developer's history.
+
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// One HTTP/1.1 request → (status, body).
+fn http(
+    port: u16,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect to the test server");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set a read timeout");
+    let mut req =
+        format!("{method} {target} HTTP/1.1\r\nConnection: close\r\nHost: 127.0.0.1:{port}\r\n");
+    for (k, v) in headers {
+        req += &format!("{k}: {v}\r\n");
+    }
+    req += &format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    s.write_all(req.as_bytes()).expect("send the request");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let status = out
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = out.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, body.to_string())
+}
+
+/// The server process; killed when the test ends, however it ends.
+struct Server {
+    child: Child,
+    port: u16,
+    _config: tempfile::TempDir,
+    config_path: std::path::PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    /// Start `flashkraft-web --demo` on a free port. `step_ms` is the pace
+    /// of the simulated flash.
+    fn start(step_ms: &str, extra: &[&str]) -> Self {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("find a free port")
+            .port();
+        let config = tempfile::tempdir().expect("settings directory");
+        let child = Command::new(env!("CARGO_BIN_EXE_flashkraft-web"))
+            .args(["--demo", "--no-open", "--port", &port.to_string()])
+            .args(extra)
+            .env("FLASHKRAFT_CONFIG_DIR", config.path())
+            .env("FLASHKRAFT_DEMO_STEP_MS", step_ms)
+            .env_remove("FLASHKRAFT_WEB_ASSETS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start flashkraft-web");
+        let server = Self {
+            child,
+            port,
+            config_path: config.path().to_path_buf(),
+            _config: config,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "the server did not come up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server
+    }
+
+    fn get(&self, target: &str) -> (u16, String) {
+        http(self.port, "GET", target, &[], "")
+    }
+
+    /// The per-process token, read from the page the server itself serves.
+    fn token(&self) -> String {
+        let (status, page) = self.get("/");
+        assert_eq!(status, 200);
+        let marker = "name=\"flashkraft-token\" content=\"";
+        let start = page.find(marker).expect("the page carries the token") + marker.len();
+        page[start..]
+            .split('"')
+            .next()
+            .expect("token value")
+            .to_string()
+    }
+
+    fn post(&self, target: &str, token: &str, body: &str) -> (u16, String) {
+        http(
+            self.port,
+            "POST",
+            target,
+            &[
+                ("content-type", "application/json"),
+                ("x-flashkraft-token", token),
+            ],
+            body,
+        )
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let (status, body) = self.get("/api/flash");
+        assert_eq!(status, 200);
+        serde_json::from_str(&body).expect("flash status is JSON")
+    }
+
+    /// Poll until the job is no longer running; returns the final status.
+    fn wait_until_finished(&self) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = self.status();
+            if status["present"] == true && status["running"] == false {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the flash never finished: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn image(dir: &std::path::Path, name: &str, content: &[u8]) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, content).expect("write the test image");
+    path.display().to_string()
+}
+
+fn start_request(image: &str, devices: &[&str], confirm: usize) -> String {
+    serde_json::json!({ "image": image, "devices": devices, "confirm": confirm }).to_string()
+}
+
+#[test]
+fn two_drives_are_flashed_and_recorded() {
+    let server = Server::start("1", &[]);
+    let token = server.token();
+    let dir = tempfile::tempdir().unwrap();
+    let img = image(dir.path(), "os.img", &[7u8; 64 * 1024]);
+
+    let (status, body) = server.post(
+        "/api/flash",
+        &token,
+        &start_request(&img, &["/dev/sdb", "/dev/sdc"], 2),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let done = server.wait_until_finished();
+    assert_eq!(done["done"], 2, "{done}");
+    assert_eq!(done["failed"], 0);
+    assert_eq!(done["progress"], 1.0);
+    let targets = done["targets"].as_array().unwrap();
+    assert!(
+        targets
+            .iter()
+            .all(|t| t["status"] == "done" && t["progress"] == 1.0)
+    );
+
+    // Both drives are in the history — in this run's own settings directory.
+    let (_, history) = server.get("/api/history");
+    let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 2, "{history}");
+    assert!(history[0]["image_name"] == "os.img");
+    assert!(server.config_path.join("web-settings.json").is_file());
+
+    // A finished job does not block the next one.
+    let (status, _) = server.post("/api/flash", &token, &start_request(&img, &["/dev/sdb"], 1));
+    assert_eq!(status, 200);
+    server.wait_until_finished();
+}
+
+#[test]
+fn a_running_flash_blocks_a_second_one_and_can_be_cancelled() {
+    // Slow enough that the flash is certainly still running when we act.
+    let server = Server::start("200", &[]);
+    let token = server.token();
+    let dir = tempfile::tempdir().unwrap();
+    let img = image(dir.path(), "os.img", &[7u8; 4096]);
+    let request = start_request(&img, &["/dev/sdb"], 1);
+
+    assert_eq!(server.post("/api/flash", &token, &request).0, 200);
+    assert_eq!(server.status()["running"], true);
+
+    let (status, body) = server.post("/api/flash", &token, &request);
+    assert_eq!(status, 409, "{body}");
+
+    assert_eq!(server.post("/api/flash/cancel", &token, "{}").0, 200);
+    let done = server.wait_until_finished();
+    assert_eq!(done["failed"], 1, "{done}");
+    assert!(
+        done["targets"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled")
+    );
+    // Nothing was flashed, so nothing is recorded.
+    let (_, history) = server.get("/api/history");
+    assert_eq!(history.trim(), "[]");
+}
+
+#[test]
+fn requests_that_must_not_start_a_flash() {
+    let server = Server::start("1", &[]);
+    let token = server.token();
+    let dir = tempfile::tempdir().unwrap();
+    let img = image(dir.path(), "os.img", &[7u8; 4096]);
+    let packed = image(
+        dir.path(),
+        "os.img.xz",
+        &[0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2],
+    );
+
+    let refused = |body: String| {
+        let (status, text) = server.post("/api/flash", &token, &body);
+        assert_eq!(status, 400, "{text}");
+        text
+    };
+    // the system disk of the demo set
+    assert!(refused(start_request(&img, &["/dev/nvme0n1"], 1)).contains("/dev/nvme0n1"));
+    // a path that is no drive at all
+    assert!(refused(start_request(&img, &["/etc/passwd"], 1)).contains("not a detected drive"));
+    // a compressed image
+    assert!(refused(start_request(&packed, &["/dev/sdb"], 1)).contains("xz"));
+    // the count the user confirmed is not the count selected
+    assert!(refused(start_request(&img, &["/dev/sdb", "/dev/sdc"], 1)).contains("confirm"));
+    // a missing image
+    refused(start_request("/nonexistent/os.img", &["/dev/sdb"], 1));
+
+    // without the token, whatever the body
+    let (status, _) = http(
+        server.port,
+        "POST",
+        "/api/flash",
+        &[("content-type", "application/json")],
+        &start_request(&img, &["/dev/sdb"], 1),
+    );
+    assert_eq!(status, 403);
+
+    assert_eq!(server.status()["present"], false, "no job was created");
+}
+
+#[test]
+fn a_read_only_server_never_flashes() {
+    let server = Server::start("1", &["--read-only"]);
+    let token = server.token();
+    let dir = tempfile::tempdir().unwrap();
+    let img = image(dir.path(), "os.img", &[7u8; 4096]);
+
+    let (status, body) = server.post("/api/flash", &token, &start_request(&img, &["/dev/sdb"], 1));
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(server.status()["present"], false);
+    // It still lists the drives.
+    let (status, drives) = server.get("/api/drives");
+    assert_eq!(status, 200);
+    assert!(drives.contains("/dev/sdb"));
+}
+
+#[test]
+fn the_binary_lists_its_themes() {
+    let out = Command::new(env!("CARGO_BIN_EXE_flashkraft-web"))
+        .arg("--list-themes")
+        .output()
+        .expect("run flashkraft-web");
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).lines().count(),
+        flashkraft_core::THEME_COUNT
+    );
+}

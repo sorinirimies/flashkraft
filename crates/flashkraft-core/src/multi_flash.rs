@@ -28,7 +28,7 @@ use crate::flash_worker::{CANCELLED_MSG, is_terminal, spawn_flash_worker};
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
 
 /// One message of a multi-device flash.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MultiUpdate {
     /// An update for target `index` (position in the list given to the spawner).
     Target {
@@ -41,7 +41,7 @@ pub enum MultiUpdate {
 }
 
 /// Outcome of a multi-device flash.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MultiSummary {
     pub succeeded: Vec<String>,
     /// `(device, error)`.
@@ -49,6 +49,17 @@ pub struct MultiSummary {
 }
 
 impl MultiSummary {
+    /// The summary of a batch that failed as a whole: `error` for every device.
+    pub fn all_failed(devices: &[PathBuf], error: &str) -> Self {
+        Self {
+            succeeded: Vec::new(),
+            failed: devices
+                .iter()
+                .map(|d| (d.display().to_string(), error.to_string()))
+                .collect(),
+        }
+    }
+
     /// `true` when nothing failed.
     pub fn all_ok(&self) -> bool {
         self.failed.is_empty()
@@ -129,9 +140,9 @@ pub fn spawn_multi_flash(
             }
             let _ = tx.send(MultiUpdate::Finished(s));
         });
-    if spawned.is_err() {
-        // Cannot happen short of resource exhaustion; the receiver just closes.
-    }
+    // A failed spawn (resource exhaustion) drops `tx`: the receiver closes
+    // without `Finished`, which every consumer treats as a failed batch.
+    drop(spawned);
     rx
 }
 
@@ -181,7 +192,13 @@ fn run_target(
             break;
         }
     }
-    record(verdict.unwrap_or_else(|| Err("Flash worker vanished".into())));
+    // The worker always ends with a verdict; should it ever vanish, say so —
+    // a target must not stay "running" in a UI for ever.
+    record(verdict.unwrap_or_else(|| {
+        let error = crate::flash_worker::TERMINATED_MSG.to_string();
+        send(FlashUpdate::Failed(error.clone()));
+        Err(error)
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +246,7 @@ impl TargetState {
     pub fn overall(&self) -> f32 {
         match self.status {
             TargetStatus::Done => 1.0,
-            _ => (self.write * 0.5 + self.verify * 0.5).clamp(0.0, 1.0),
+            _ => crate::flash_helper::overall_progress(self.write, self.verify),
         }
     }
 
@@ -286,6 +303,7 @@ impl MultiState {
                         t.verify = *overall;
                         t.speed_mb_s = *speed_mb_s;
                     }
+                    FlashUpdate::Stage(stage) => t.message = stage.to_string(),
                     FlashUpdate::Message(m) => t.message = m.clone(),
                     FlashUpdate::Completed => {
                         t.status = TargetStatus::Done;
@@ -522,7 +540,6 @@ mod tests {
         st.apply(&up(
             0,
             FlashUpdate::VerifyProgress {
-                phase: "device",
                 overall: 0.5,
                 bytes_read: 1,
                 total_bytes: 2,

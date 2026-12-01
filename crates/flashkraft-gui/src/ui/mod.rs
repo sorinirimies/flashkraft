@@ -70,6 +70,13 @@ pub fn view(state: &FlashKraft) -> Element<'_, Message> {
 
     // About / Settings overlay everything else, including mid-flash and error screens,
     // so they are reachable (and closeable) whatever the app is doing underneath.
+    // The confirmation dialog sits on top of the main view while it is open.
+    let base: Element<'_, Message> = if state.confirm_open && !state.is_flashing() {
+        iced::widget::stack![base, components::confirm_dialog::view_confirm(state)].into()
+    } else {
+        base
+    };
+
     if state.show_about {
         iced::widget::stack![base, components::about::view_about()].into()
     } else if state.show_settings {
@@ -153,6 +160,113 @@ mod tests {
         let _ = view(&state);
         state.device_selection_open = false;
         state.error_message = Some("boom".into());
+        let _ = view(&state);
+        state.error_message = None;
+        state.confirm_open = true;
+        let _ = view(&state);
+        state.confirm_open = false;
+        // flashing, verifying, stopping
+        state.begin_flash_state();
+        let _ = view(&state);
+        state.verify_progress = Some(0.4);
+        state.flash_log_line = "Warning — something".into();
+        let _ = view(&state);
+        state.cancelling = true;
+        let _ = view(&state);
+        state.flash_complete = true;
+        let _ = view(&state);
+    }
+
+    use crate::domain::{DriveInfo, ImageInfo};
+
+    fn loaded_state() -> FlashKraft {
+        let mut state = FlashKraft::new();
+        state.selected_image = Some(ImageInfo {
+            path: "/isos/debian.iso".into(),
+            name: "debian.iso".into(),
+            size_mb: 700.0,
+        });
+        let mut system = DriveInfo::new("Disk".into(), "/".into(), 500.0, "/dev/sda".into());
+        system.is_system = true;
+        system.disabled = true;
+        let mut locked = DriveInfo::new("Card".into(), "/m".into(), 16.0, "/dev/sdd".into());
+        locked.is_read_only = true;
+        state.available_drives = vec![
+            system,
+            locked,
+            DriveInfo::new("Ultra".into(), "/media/u".into(), 32.0, "/dev/sdb".into()),
+            DriveInfo::new("Huge".into(), "/media/h".into(), 512.0, "/dev/sdc".into()),
+        ];
+        state
+    }
+
+    /// The main view is laid out lazily (`responsive`), so build it for each
+    /// breakpoint directly: compact, medium and wide.
+    #[test]
+    fn main_view_builds_at_every_breakpoint_and_selection_state() {
+        let widths = [
+            layout::MIN_WINDOW.0,
+            layout::COMPACT_BELOW - 1.0,
+            layout::COMPACT_BELOW,
+            layout::MEDIUM_BELOW,
+            2400.0,
+        ];
+        for width in widths {
+            let metrics = layout::Metrics::for_width(width);
+            let mut state = FlashKraft::new();
+            let _ = view_main_sized(&state, metrics); // nothing chosen
+            state = loaded_state();
+            let _ = view_main_sized(&state, metrics); // image only
+            state.selected_target = Some(state.available_drives[2].clone());
+            let _ = view_main_sized(&state, metrics); // ready
+            state.marked_targets = vec![
+                state.available_drives[2].clone(),
+                state.available_drives[3].clone(),
+            ];
+            let _ = view_main_sized(&state, metrics); // batch
+            state.device_selection_open = true;
+            let _ = view_main_sized(&state, metrics); // picker
+        }
+    }
+
+    #[test]
+    fn overlays_and_the_update_banner_build() {
+        let mut state = loaded_state();
+        state.update_banner = Some(crate::core::state::UpdateBanner {
+            latest_version: "9.9.9".into(),
+            shown_at: std::time::Instant::now(),
+        });
+        let _ = view(&state);
+        state.show_about = true;
+        let _ = view(&state);
+        state.show_about = false;
+        state.show_settings = true;
+        let _ = view(&state);
+    }
+
+    #[test]
+    fn batch_progress_and_completion_build() {
+        let mut state = loaded_state();
+        state.marked_targets = vec![
+            state.available_drives[2].clone(),
+            state.available_drives[3].clone(),
+        ];
+        state.begin_flash_state();
+        let batch = state.batch.as_mut().expect("two drives make a batch");
+        batch.apply(&flashkraft_core::MultiUpdate::Target {
+            index: 0,
+            device: "/dev/sdb".into(),
+            update: flashkraft_core::FlashUpdate::Failed("boom".into()),
+        });
+        batch.apply(&flashkraft_core::MultiUpdate::Target {
+            index: 1,
+            device: "/dev/sdc".into(),
+            update: flashkraft_core::FlashUpdate::Completed,
+        });
+        let _ = view(&state);
+        state.cancelling = true;
+        let _ = view(&state);
+        state.flash_complete = true;
         let _ = view(&state);
     }
 }

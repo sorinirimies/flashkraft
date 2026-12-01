@@ -175,18 +175,14 @@ impl TuiStorage {
 
     #[cfg_attr(test, allow(dead_code))]
     fn settings_path() -> Option<PathBuf> {
-        let mut path = dirs::config_dir()?;
-        path.push("flashkraft");
-        std::fs::create_dir_all(&path).ok()?;
-        path.push("tui-settings.json");
-        Some(path)
+        let dir = flashkraft_core::settings::config_dir()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join(flashkraft_core::settings::TUI_SETTINGS_FILE))
     }
 
     fn flush(&self) {
         let Some(path) = &self.path else { return };
-        if let Ok(json) = serde_json::to_string_pretty(&self.settings) {
-            let _ = std::fs::write(path, json);
-        }
+        let _ = flashkraft_core::settings::write_json_atomic(path, &self.settings);
     }
 }
 

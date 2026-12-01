@@ -46,8 +46,12 @@ pub enum Message {
     /// User clicked to close the device selection view
     CloseDeviceSelection,
 
-    /// User clicked the "Flash" button
+    /// User clicked the "Flash" button — opens the confirmation dialog
     FlashClicked,
+    /// User confirmed the dialog: start erasing the listed drives
+    ConfirmFlash,
+    /// User backed out of the confirmation dialog
+    CancelConfirm,
 
     /// User clicked the "Reset" button (start over)
     ResetClicked,
@@ -84,8 +88,14 @@ pub enum Message {
 
     /// Verification read-back progress update.
     ///
-    /// Contains (overall 0.0–1.0 across both passes, phase, bytes_read, total_bytes, speed_mb_s)
-    VerifyProgressUpdate(f32, &'static str, u64, u64, f32),
+    /// Contains (fraction 0.0–1.0, bytes_read, total_bytes, speed_mb_s)
+    VerifyProgressUpdate(f32, u64, u64, f32),
+    /// The flash pipeline entered a new stage
+    StageChanged(flashkraft_core::FlashStage),
+    /// A single-drive flash is over: the stream's last message. Normally the
+    /// verdict already arrived as [`Message::FlashCompleted`]; this covers a
+    /// flash that ended without one.
+    FlashFinished(flashkraft_core::MultiSummary),
 
     /// Status message from flash operation
     Status(String),

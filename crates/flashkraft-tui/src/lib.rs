@@ -108,15 +108,15 @@ where
 
     // ── USB hotplug watcher ───────────────────────────────────────────────────
     //
-    // Spawn a background task that listens for block-device connect / disconnect
-    // events via `watch_usb_events()` (inotify on Linux, FSEvents on macOS,
-    // ReadDirectoryChangesW on Windows) and forwards a bare `()` trigger over
-    // an unbounded channel.  `poll_hotplug()` drains the channel each tick and
-    // starts a fresh drive enumeration when triggered.
+    // Spawn a background task that listens for disks being connected or
+    // disconnected via `watch_usb_events()` and forwards a bare `()` trigger
+    // over an unbounded channel.  `poll_hotplug()` drains the channel each
+    // tick and starts a fresh drive enumeration when triggered.
     //
-    // The task lives for the entire lifetime of the application.  If the OS
-    // refuses to create the watch (no USB subsystem) we log and move on —
-    // the manual r/F5 refresh path still works normally.
+    // The task lives for the entire lifetime of the application (`App::reset`
+    // keeps the receiver).  If the watcher cannot be started we move on —
+    // the manual r/F5 refresh path still works normally.  Nothing is printed:
+    // stderr would be drawn over the alternate screen.
     {
         use flashkraft_core::commands::watch_usb_events;
         use futures::StreamExt as _;
@@ -126,18 +126,14 @@ where
         app.hotplug_rx = Some(rx);
 
         tokio::spawn(async move {
-            match watch_usb_events() {
-                Ok(mut stream) => {
-                    while stream.next().await.is_some() {
-                        // A send failure means the App (and its receiver) was
-                        // dropped — the TUI is shutting down; exit the task.
-                        if tx.send(()).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[hotplug] watch_usb_events failed: {e}");
+            let Ok(mut stream) = watch_usb_events() else {
+                return;
+            };
+            while stream.next().await.is_some() {
+                // A send failure means the App (and its receiver) was
+                // dropped — the TUI is shutting down; exit the task.
+                if tx.send(()).is_err() {
+                    break;
                 }
             }
         });

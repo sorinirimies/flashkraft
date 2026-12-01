@@ -11,7 +11,7 @@
 //! - Live drive detection    (r / F5)
 //! - Drive info + pie-chart
 //! - Confirm-flash checklist
-//! - Real flash progress (requires a connected USB target and setuid-root install)
+//! - Real flash progress (needs a USB target and root — use the installed `flashkraft-tui`)
 //!
 //! # Keyboard quick-reference
 //!
@@ -49,16 +49,12 @@
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // ── Capture real UID for setuid-root privilege model ─────────────────────
+    // ── Credentials ──────────────────────────────────────────────────────────
     //
-    // If the binary is installed setuid-root, getuid() returns the invoking
-    // user's UID while geteuid() returns 0.  We store the real UID so the
-    // flash pipeline can drop back to it after opening the block device.
-    #[cfg(unix)]
-    {
-        let real_uid = nix::unistd::getuid();
-        flashkraft_core::flash_helper::set_real_uid(real_uid.as_raw());
-    }
+    // The example never asks for root (`false`): it is for looking at the UI.
+    // A flash started from it works with a setuid-root binary and otherwise
+    // reports that it has no permission to write the device.
+    flashkraft_core::flash_helper::initialize_privileges(false).map_err(anyhow::Error::msg)?;
 
     // ── Banner (written before alternate screen opens) ────────────────────────
     eprintln!();
@@ -74,10 +70,8 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("    4. Read the safety checklist, press y to flash");
     eprintln!("    5. Press q or Esc when done");
     eprintln!();
-    eprintln!("  Requires setuid-root install for the actual flash step.");
-    eprintln!("  Run: sudo chown root:root /usr/bin/flashkraft-tui");
-    eprintln!("       sudo chmod u+s       /usr/bin/flashkraft-tui");
-    eprintln!("  Or:  just install tui");
+    eprintln!("  This example does not ask for root, so a real flash is refused.");
+    eprintln!("  Try it without a drive:  FLASHKRAFT_DEMO=1 cargo run -p flashkraft-tui");
     eprintln!("  ─────────────────────────────────────────────");
     eprintln!();
 

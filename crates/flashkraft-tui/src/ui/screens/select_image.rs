@@ -35,12 +35,15 @@ pub(in crate::ui) fn render_select_image(
         ])
         .split(body);
 
+    // Recent flashes, in the space under the input field when there is some.
+    render_recent_flashes(app, frame, rows[3], pal);
+
     // Instruction panel
     let instr = Paragraph::new(vec![
         Line::from(vec![
             Span::styled("Enter the full path to an ", Style::default().fg(pal.muted)),
             Span::styled(
-                ".iso / .img",
+                ".iso / .img / .raw",
                 Style::default().fg(pal.border).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -107,6 +110,45 @@ pub(in crate::ui) fn render_select_image(
         .style(Style::default().fg(pal.foreground))
         .block(themed_block!(mode_label, border_color, border_color));
     frame.render_widget(input_para, rows[2]);
+}
+
+/// Lines the "Recent flashes" panel needs to be worth drawing: one entry
+/// plus its border.
+const RECENT_MIN_HEIGHT: u16 = 4;
+
+/// The history of all three front-ends, newest first — as many lines as fit.
+fn render_recent_flashes(app: &App, frame: &mut Frame, area: Rect, pal: &tui_nuances::Theme) {
+    if app.history.is_empty() || area.height < RECENT_MIN_HEIGHT + 1 {
+        return;
+    }
+    // Leave a blank line between the input field and the panel.
+    let area = Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
+    };
+    let fits = usize::from(area.height.saturating_sub(2));
+    let now = flashkraft_core::now_unix();
+    let lines: Vec<Line> = app
+        .history
+        .iter()
+        .take(fits)
+        .map(|entry| {
+            Line::from(Span::styled(
+                format!(" {}", entry.summary(now)),
+                Style::default().fg(pal.muted),
+            ))
+        })
+        .collect();
+    let height = (lines.len() as u16 + 2).min(area.height);
+    frame.render_widget(
+        Paragraph::new(lines).block(themed_block!(
+            " \u{1f553}  Recent flashes ",
+            pal.muted,
+            pal.muted
+        )),
+        Rect { height, ..area },
+    );
 }
 
 pub(in crate::ui) fn render_browse_image(

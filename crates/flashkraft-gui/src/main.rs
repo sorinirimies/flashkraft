@@ -1,27 +1,26 @@
 //! FlashKraft GUI — application entry point.
 //!
-//! On Unix, a setuid-root installation starts with a saved root identity but
-//! immediately drops its effective UID to the invoking user before Iced or any
-//! other UI subsystem is initialized. The core flash pipeline regains root only
-//! for narrowly scoped raw-device operations.
+//! The window process is never root. How it gets to write a raw device
+//! depends on the install:
 //!
-//! Unlike the TUI, the GUI never attempts transparent sudo/pkexec re-exec of
-//! *itself*: doing so would replace the whole process image, breaking the
-//! native file-picker's access to the desktop D-Bus/portal session. GUI
-//! installs should still be setuid-root (`just install`, `just install-nix`,
-//! or the NixOS module) for the fast, prompt-free path.
+//! - **setuid-root install** (packages that set the bit, the NixOS module):
+//!   the process starts with a saved root identity and drops its effective
+//!   UID to the invoking user before Iced or any other UI subsystem starts.
+//!   The flash pipeline regains root only for single device operations.
+//! - **plain build** (`cargo run`, `cargo install`, `just install`): the
+//!   flash runs in a short-lived, headless child started through `pkexec` —
+//!   see [`flashkraft_gui::privileged_helper`].
 //!
-//! For unprivileged builds (e.g. `cargo run`), the flash pipeline instead
-//! escalates only the raw-device write by spawning a short-lived, headless
-//! privileged **child** process via `pkexec`/`sudo` — the GUI process itself
-//! keeps running throughout. See [`flashkraft_gui::privileged_helper`] for
-//! the full design.
+//! Unlike the TUI, the GUI never re-execs *itself* through sudo/pkexec: that
+//! replaces the whole process image and breaks the native file picker's
+//! access to the desktop D-Bus/portal session.
 
 fn main() -> iced::Result {
-    // Hidden, non-interactive worker mode: spawned via `pkexec`/`sudo` by an
-    // unprivileged GUI instance (e.g. `cargo run`) to perform the raw-device
-    // flash when the binary isn't installed setuid-root. Never initializes
-    // Iced, D-Bus, or any UI subsystem — see `privileged_helper` for details.
+    // Hidden, non-interactive worker mode: started through `pkexec`/`sudo` by
+    // an unprivileged GUI to perform the flash. It refuses to run unless it
+    // was started by root and re-validates every target itself — see
+    // `privileged_helper` — so the flag gives nothing to a normal user, also
+    // on a setuid-root install.
     if let Some(code) = flashkraft_gui::privileged_helper::run_if_invoked() {
         std::process::exit(code);
     }

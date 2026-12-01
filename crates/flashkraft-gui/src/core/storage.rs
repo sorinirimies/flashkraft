@@ -165,6 +165,16 @@ impl Storage {
         Ok(Self { path, settings })
     }
 
+    /// A store whose file is `gui-settings.json` in `dir` (tests, portable
+    /// installs). The directory is created when missing.
+    pub fn in_dir(dir: &std::path::Path) -> Result<Self, String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create config directory: {e}"))?;
+        let path = dir.join(flashkraft_core::settings::GUI_SETTINGS_FILE);
+        let settings = Self::load_from(&path);
+        Ok(Self { path, settings })
+    }
+
     /// Return the active [`Theme`], or `None` if the stored name is unrecognised.
     pub fn load_theme(&self) -> Option<Theme> {
         theme_from_string(&self.settings.theme)
@@ -237,13 +247,11 @@ impl Storage {
     // ── Internal ─────────────────────────────────────────────────────────────
 
     fn settings_path() -> Result<PathBuf, String> {
-        let mut path =
-            dirs::config_dir().ok_or_else(|| "Could not determine config directory".to_string())?;
-        path.push("flashkraft");
-        std::fs::create_dir_all(&path)
+        let dir = flashkraft_core::settings::config_dir()
+            .ok_or_else(|| "Could not determine config directory".to_string())?;
+        std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create config directory: {e}"))?;
-        path.push("gui-settings.json");
-        Ok(path)
+        Ok(dir.join(flashkraft_core::settings::GUI_SETTINGS_FILE))
     }
 
     fn load_from(path: &PathBuf) -> GuiSettings {
@@ -254,9 +262,8 @@ impl Storage {
     }
 
     fn flush(&self) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(&self.settings)
-            .map_err(|e| format!("Failed to serialise settings: {e}"))?;
-        std::fs::write(&self.path, json).map_err(|e| format!("Failed to write settings file: {e}"))
+        flashkraft_core::settings::write_json_atomic(&self.path, &self.settings)
+            .map_err(|e| format!("Failed to write settings file: {e}"))
     }
 }
 

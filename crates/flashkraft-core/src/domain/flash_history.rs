@@ -49,6 +49,43 @@ impl FlashHistoryEntry {
     }
 }
 
+impl FlashHistoryEntry {
+    /// The image's file name (the path may use `/` or `\\`).
+    pub fn image_name(&self) -> &str {
+        self.image_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&self.image_path)
+    }
+
+    /// How long ago the flash finished, seen from `now_unix` — the wording
+    /// every front-end shows.
+    pub fn ago(&self, now_unix: u64) -> String {
+        ago(now_unix, self.completed_at_unix)
+    }
+
+    /// One line for a history list: `debian.iso → SanDisk Ultra (32.0 GB) · 2 h ago`.
+    pub fn summary(&self, now_unix: u64) -> String {
+        format!(
+            "{} → {} · {}",
+            self.image_name(),
+            self.drive_label,
+            self.ago(now_unix)
+        )
+    }
+}
+
+/// `"just now"`, `"5 min ago"`, `"3 h ago"`, `"2 d ago"`.
+pub fn ago(now: u64, then: u64) -> String {
+    let d = now.saturating_sub(then);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        _ => format!("{} d ago", d / 86_400),
+    }
+}
+
 /// Push `entry` to the front of `history` (most recent first) and trim to
 /// [`MAX_HISTORY_ENTRIES`].
 pub fn push_entry(history: &mut Vec<FlashHistoryEntry>, entry: FlashHistoryEntry) {
@@ -100,5 +137,35 @@ mod tests {
             history[0].image_path,
             format!("img-{}.img", MAX_HISTORY_ENTRIES + 4)
         );
+    }
+
+    #[test]
+    fn ago_wording() {
+        assert_eq!(ago(100, 100), "just now");
+        assert_eq!(ago(100, 200), "just now", "a clock that went back");
+        assert_eq!(ago(159, 100), "just now");
+        assert_eq!(ago(160, 100), "1 min ago");
+        assert_eq!(ago(3700, 100), "1 h ago");
+        assert_eq!(ago(86_500, 100), "1 d ago");
+    }
+
+    #[test]
+    fn summary_names_image_drive_and_age() {
+        let entry = FlashHistoryEntry {
+            image_path: "/home/me/isos/debian.iso".into(),
+            drive_label: "SanDisk (32.0 GB)".into(),
+            size_mb: 700.0,
+            completed_at_unix: 1000,
+        };
+        assert_eq!(entry.image_name(), "debian.iso");
+        assert_eq!(
+            entry.summary(1000 + 7200),
+            "debian.iso → SanDisk (32.0 GB) · 2 h ago"
+        );
+        let windows = FlashHistoryEntry {
+            image_path: r"C:\Users\me\win.iso".into(),
+            ..entry
+        };
+        assert_eq!(windows.image_name(), "win.iso");
     }
 }

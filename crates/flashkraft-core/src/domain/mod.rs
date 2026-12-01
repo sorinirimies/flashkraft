@@ -12,8 +12,8 @@ pub mod image_info;
 pub use constraints::{
     CompatibilityStatus, CompatibilityStatusType, LARGE_DRIVE_SIZE,
     get_drive_image_compatibility_statuses, is_drive_valid, is_source_drive, is_system_drive,
-    mark_invalid_drives,
+    mark_invalid_drives, validate_flash_target, validate_targets,
 };
 pub use drive_info::DriveInfo;
 pub use flash_history::{FlashHistoryEntry, MAX_HISTORY_ENTRIES, push_entry as push_history_entry};
-pub use image_info::ImageInfo;
+pub use image_info::{IMAGE_EXTENSIONS, ImageFormat, ImageInfo, has_image_extension};

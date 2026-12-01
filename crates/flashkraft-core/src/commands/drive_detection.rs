@@ -1,23 +1,24 @@
 //! Drive Detection — USB-aware block device enumeration (cross-platform)
 //!
-//! Enumerates removable USB storage devices using only native OS interfaces —
-//! no third-party USB library required.
+//! Enumerates removable storage (USB drives everywhere, plus SD cards in a
+//! built-in reader on Linux) using only native OS interfaces — no third-party
+//! USB library required.
 //!
 //! | Platform | Primary source          | Metadata source                        | Block node format       |
 //! |----------|-------------------------|----------------------------------------|-------------------------|
 //! | Linux    | sysfs (`/sys/block`)    | sysfs attributes (world-readable)      | `/dev/sdX`              |
 //! | macOS    | `diskutil list/info`    | `system_profiler SPUSBDataType -json`  | `/dev/rdiskN` (raw)     |
-//! | Windows  | `wmic diskdrive`        | PNPDeviceID field (VID/PID parsing)    | `\\.\PhysicalDriveN`    |
+//! | Windows  | `Win32_DiskDrive` (CIM) | PNPDeviceID field (VID/PID parsing)    | `\\.\PhysicalDriveN`    |
 //!
 //! ## Privilege notes
 //!
 //! - **Linux**: sysfs attributes under `/sys/block` and `/sys/devices` are
-//!   world-readable — no root needed for enumeration. Writing still requires
-//!   the binary to be setuid-root.
-//! - **macOS**: `/dev/rdiskN` requires root; the flash pipeline's `seteuid(0)`
+//!   world-readable — no root needed for enumeration. Writing needs root
+//!   (see `flash_helper`).
+//! - **macOS**: `/dev/rdiskN` requires root; the flash pipeline's root window
 //!   handles this.
-//! - **Windows**: the process must run as Administrator for writing;
-//!   `open_device_for_writing` in `flash_helper.rs` gives a clear error if not.
+//! - **Windows**: the process must run as Administrator for writing; the
+//!   flash pipeline reports a clear error if it does not.
 
 use crate::domain::drive_info::{DriveInfo, UsbInfo};
 
@@ -33,14 +34,23 @@ use crate::domain::drive_info::{DriveInfo, UsbInfo};
 /// - Size in GB.
 /// - `usb_info` populated with VID/PID/manufacturer/product/serial/speed.
 pub async fn load_drives() -> Vec<DriveInfo> {
-    load_drives_sync()
+    // Detection reads sysfs or runs `diskutil`/PowerShell, which can take
+    // seconds: do it on a thread of its own, whatever executor polls this
+    // (Tokio in the TUI and web server, Iced's thread pool in the GUI).
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("flashkraft-drives".into())
+        .spawn(move || {
+            let _ = tx.send(load_drives_sync());
+        });
+    match spawned {
+        Ok(_) => rx.await.unwrap_or_default(),
+        Err(_) => load_drives_sync(),
+    }
 }
 
-/// Synchronous implementation — called from a blocking thread pool via
-/// [`load_drives`].
-///
-/// Exposed as `pub` so unit tests and the TUI can call it without a Tokio
-/// runtime.
+/// Synchronous implementation — [`load_drives`] runs it on the blocking
+/// thread pool. Call it directly from code that is already on its own thread.
 pub fn load_drives_sync() -> Vec<DriveInfo> {
     if super::demo::is_demo() {
         return super::demo::demo_drives();
@@ -91,17 +101,26 @@ fn build_display_name(info: &UsbInfo, dev_name: &str) -> String {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::collections::HashMap;
+    use crate::mounts::{self, MountEntry};
     use std::path::{Path, PathBuf};
 
-    /// Enumerate all USB block devices via sysfs. No elevated privileges required.
+    /// Enumerate the flashable drives via sysfs. No elevated privileges required.
     pub(super) fn enumerate() -> Vec<DriveInfo> {
-        let block_root = Path::new("/sys/block");
+        let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+        enumerate_in(Path::new("/sys/block"), &mounts::read(), &swaps)
+    }
+
+    /// [`enumerate`] over a given `/sys/block`-shaped directory, mount table
+    /// and `/proc/swaps` text — what the tests drive with a made-up tree.
+    pub(super) fn enumerate_in(
+        block_root: &Path,
+        table: &[MountEntry],
+        swaps: &str,
+    ) -> Vec<DriveInfo> {
         let Ok(entries) = std::fs::read_dir(block_root) else {
             return Vec::new();
         };
 
-        let mounts = read_proc_mounts();
         let mut drives = Vec::new();
 
         for entry in entries.flatten() {
@@ -120,11 +139,15 @@ mod linux {
                 Err(_) => continue,
             };
 
-            // Walk up the sysfs hierarchy to find the USB device directory
-            // (identified by presence of idVendor). Skips non-USB block devices.
-            let Some(usb_dir) = find_usb_sysfs_dir(&canonical) else {
+            // Two kinds of removable storage are offered: disks behind a USB
+            // device (found by walking up to the directory with `idVendor`),
+            // and SD cards in a built-in reader (`mmcblkN` of type `SD`).
+            let usb_info = find_usb_sysfs_dir(&canonical).map(|d| read_usb_info_from_sysfs(&d));
+            let sd_card_name = is_sd_card(&block_sysfs)
+                .then(|| read_sysfs_str(&block_sysfs.join("device/name")).unwrap_or_default());
+            if usb_info.is_none() && sd_card_name.is_none() {
                 continue;
-            };
+            }
 
             // ── Capacity ──────────────────────────────────────────────────────
             let size_sectors = read_sysfs_u64(&block_sysfs.join("size")).unwrap_or(0);
@@ -144,21 +167,26 @@ mod linux {
             // ── Paths ─────────────────────────────────────────────────────────
             let device_path = format!("/dev/{dev_name}");
             let mount_point =
-                find_mount_point(&dev_name, &mounts).unwrap_or_else(|| device_path.clone());
+                mounts::mount_point_of(table, &device_path).unwrap_or_else(|| device_path.clone());
 
-            // ── USB metadata from sysfs (world-readable) ──────────────────────
-            let usb_info = read_usb_info_from_sysfs(&usb_dir);
-            let name = build_display_name(&usb_info, &dev_name);
+            let name = match (&usb_info, sd_card_name) {
+                (Some(info), _) => build_display_name(info, &dev_name),
+                (None, Some(card)) if card.is_empty() => format!("SD card ({dev_name})"),
+                (None, Some(card)) => format!("SD card {card} ({dev_name})"),
+                (None, None) => dev_name.clone(),
+            };
 
-            let drive = DriveInfo::with_constraints(
+            let mut drive = DriveInfo::with_constraints(
                 name,
                 mount_point,
                 size_gb,
-                device_path,
-                device_has_system_mount(&dev_name, &mounts),
+                device_path.clone(),
+                is_in_use_by_system(&device_path, &block_sysfs, table, swaps),
                 is_read_only,
-            )
-            .with_usb_info(usb_info);
+            );
+            if let Some(info) = usb_info {
+                drive = drive.with_usb_info(info);
+            }
 
             drives.push(drive);
         }
@@ -166,18 +194,93 @@ mod linux {
         drives
     }
 
-    /// Return `true` for device names that should never be offered as flash
-    /// targets: loop devices, RAM disks, device-mapper, zram, NVMe, eMMC,
-    /// optical drives.
+    /// Return `true` for device names that are never flash targets: loop
+    /// devices, RAM disks, device-mapper, zram, NVMe, optical drives, and the
+    /// hardware partitions of an eMMC (`mmcblk0boot0`, `mmcblk0rpmb`).
+    ///
+    /// `mmcblkN` itself is not skipped here: whether it is an SD card (offered)
+    /// or a soldered eMMC (not offered) is decided by [`is_sd_card`].
     pub(super) fn should_skip_device(name: &str) -> bool {
         name.starts_with("loop")
             || name.starts_with("ram")
             || name.starts_with("dm-")
+            || name.starts_with("md")
             || name.starts_with("zram")
             || name.starts_with("nvme")
-            || name.starts_with("mmcblk")
             || name.starts_with("sr")
+            || (name.starts_with("mmcblk") && (name.contains("boot") || name.contains("rpmb")))
             || name.is_empty()
+    }
+
+    /// `true` when the block device is an SD card (as opposed to an eMMC,
+    /// which is soldered to the board and usually holds the system).
+    pub(super) fn is_sd_card(block_sysfs: &Path) -> bool {
+        block_sysfs
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("mmcblk"))
+            && read_sysfs_str(&block_sysfs.join("device/type")).as_deref() == Some("SD")
+    }
+
+    /// Mount points whose disk is part of the running system.
+    const SYSTEM_MOUNT_POINTS: &[&str] = &[
+        "/",
+        "/boot",
+        "/boot/efi",
+        "/efi",
+        "/usr",
+        "/var",
+        "/home",
+        "/etc",
+        "/opt",
+        "/root",
+        "/srv",
+        "/nix",
+        "/nix/store",
+    ];
+
+    /// `true` when writing to the disk would damage the running system:
+    ///
+    /// - it or one of its partitions is mounted at a system mount point,
+    /// - one of them is an active swap device, or
+    /// - one of them is held by another block device (`holders/` in sysfs is
+    ///   not empty) — the backing disk of an LVM volume, a LUKS container or
+    ///   an MD array never shows up in the mount table itself.
+    pub(super) fn is_in_use_by_system(
+        device_path: &str,
+        block_sysfs: &Path,
+        table: &[MountEntry],
+        swaps: &str,
+    ) -> bool {
+        let belongs = |dev: &str| dev == device_path || mounts::is_partition_of(dev, device_path);
+
+        let system_mount = mounts::for_device(table, device_path)
+            .iter()
+            .any(|m| SYSTEM_MOUNT_POINTS.contains(&m.mount_point.as_str()));
+
+        let swap = swaps
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().next())
+            .any(belongs);
+
+        system_mount || swap || has_holders(block_sysfs)
+    }
+
+    /// `true` when the disk or one of its partitions has an entry in its
+    /// sysfs `holders` directory.
+    pub(super) fn has_holders(block_sysfs: &Path) -> bool {
+        let held = |dir: &Path| {
+            std::fs::read_dir(dir.join("holders")).is_ok_and(|mut entries| entries.next().is_some())
+        };
+        if held(block_sysfs) {
+            return true;
+        }
+        // Partitions are the sub-directories that have a `partition` file.
+        std::fs::read_dir(block_sysfs).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .any(|p| p.join("partition").exists() && held(&p))
+        })
     }
 
     /// Read a decimal integer from a single-line sysfs file.
@@ -267,69 +370,6 @@ mod linux {
             serial,
             speed,
         }
-    }
-
-    /// Parse `/proc/mounts` and return a map of bare device-name → mount-point.
-    pub(super) fn read_proc_mounts() -> HashMap<String, String> {
-        let content = std::fs::read_to_string("/proc/mounts")
-            .or_else(|_| std::fs::read_to_string("/proc/self/mounts"))
-            .unwrap_or_default();
-
-        let mut map = HashMap::new();
-        for line in content.lines() {
-            let mut parts = line.split_whitespace();
-            let dev = match parts.next() {
-                Some(d) if d.starts_with("/dev/") => d,
-                _ => continue,
-            };
-            let mount = match parts.next() {
-                Some(m) => m,
-                None => continue,
-            };
-            if let Some(name) = Path::new(dev).file_name() {
-                map.insert(name.to_string_lossy().to_string(), mount.to_string());
-            }
-        }
-        map
-    }
-
-    /// Return whether the device or one of its partitions backs a critical
-    /// system mount. USB-attached system disks are valid configurations and
-    /// must never be offered as flash targets.
-    pub(super) fn device_has_system_mount(
-        dev_name: &str,
-        mounts: &HashMap<String, String>,
-    ) -> bool {
-        mounts.iter().any(|(mounted_dev, mount_point)| {
-            let belongs_to_device = mounted_dev == dev_name
-                || (mounted_dev.starts_with(dev_name)
-                    && mounted_dev.len() > dev_name.len()
-                    && (mounted_dev.as_bytes()[dev_name.len()].is_ascii_digit()
-                        || mounted_dev.as_bytes()[dev_name.len()] == b'p'));
-
-            belongs_to_device
-                && matches!(mount_point.as_str(), "/" | "/boot" | "/boot/efi" | "/usr")
-        })
-    }
-
-    /// Find the mount point for `dev_name` or any of its partitions.
-    pub(super) fn find_mount_point(
-        dev_name: &str,
-        mounts: &HashMap<String, String>,
-    ) -> Option<String> {
-        if let Some(mp) = mounts.get(dev_name) {
-            return Some(mp.clone());
-        }
-        for (mounted_dev, mount_point) in mounts {
-            if mounted_dev.starts_with(dev_name)
-                && mounted_dev.len() > dev_name.len()
-                && (mounted_dev.as_bytes()[dev_name.len()].is_ascii_digit()
-                    || mounted_dev.as_bytes()[dev_name.len()] == b'p')
-            {
-                return Some(mount_point.clone());
-            }
-        }
-        None
     }
 }
 
@@ -754,7 +794,6 @@ mod macos {
             .args(["list", "-plist", "external"])
             .output();
         let Ok(out) = output else {
-            eprintln!("[drive_detection] diskutil list failed");
             return Vec::new();
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -783,12 +822,13 @@ mod macos {
 }
 
 // ---------------------------------------------------------------------------
-// Windows — pure parsing helpers (always compiled, tested on Linux CI runner)
+// Windows — pure parsing helpers (compiled on Windows and for tests, so the
+// Linux CI runner executes their unit tests)
 // ---------------------------------------------------------------------------
 
-/// A parsed USB disk drive from wmic output.
-#[derive(Debug)]
-#[allow(dead_code)]
+/// A USB disk drive as Windows reports it (`Win32_DiskDrive`).
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WmicDisk {
     pub(crate) device_id: String,
     pub(crate) size_bytes: u64,
@@ -798,17 +838,68 @@ pub(crate) struct WmicDisk {
     pub(crate) product_id: Option<u16>,
 }
 
+#[cfg(any(target_os = "windows", test))]
 mod windows_parse {
     use super::*;
 
-    /// Parse wmic `/format:csv` output into `WmicDisk` entries.
+    /// `true` for a `\\.\PhysicalDriveN` path. Windows itself reports the
+    /// name in upper case (`\\.\PHYSICALDRIVE1`), so case is ignored.
+    pub(super) fn is_physical_drive(device_id: &str) -> bool {
+        device_id.to_ascii_lowercase().contains("physicaldrive")
+    }
+
+    /// Parse the JSON that
+    /// `Get-CimInstance Win32_DiskDrive | Select-Object … | ConvertTo-Json`
+    /// prints: one object for a single disk, an array for several, nothing
+    /// for none. `Size` is a number in PowerShell 7 and may be a string.
+    pub(super) fn parse_cim_json(json: &str) -> Vec<WmicDisk> {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+            return Vec::new();
+        };
+        let items = match value {
+            serde_json::Value::Array(items) => items,
+            object @ serde_json::Value::Object(_) => vec![object],
+            _ => return Vec::new(),
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let text = |key: &str| {
+                    item.get(key)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                };
+                let device_id = text("DeviceID");
+                if !is_physical_drive(&device_id) {
+                    return None;
+                }
+                let size_bytes = item
+                    .get("Size")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+                    .unwrap_or(0);
+                let (vendor_id, product_id) = parse_vid_pid_from_pnp(&text("PNPDeviceID"));
+                Some(WmicDisk {
+                    device_id,
+                    size_bytes,
+                    model: text("Model"),
+                    serial: text("SerialNumber"),
+                    vendor_id,
+                    product_id,
+                })
+            })
+            .collect()
+    }
+
+    /// Parse wmic `/format:csv` output into `WmicDisk` entries (the fallback
+    /// for Windows versions that still ship `wmic` but no usable PowerShell).
     ///
     /// Expected header + data format:
     /// ```text
     /// Node,DeviceID,Model,PNPDeviceID,SerialNumber,Size
     /// HOSTNAME,\\.\PhysicalDrive1,SanDisk Ultra,USB\VID_0781&PID_5581\AA0123,AA0123,32012804608
     /// ```
-    #[allow(dead_code)]
     pub(super) fn parse_wmic_csv(csv: &str) -> Vec<WmicDisk> {
         let mut lines = csv.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
 
@@ -841,7 +932,7 @@ mod windows_parse {
             };
 
             let device_id = get(idx_device);
-            if device_id.is_empty() || !device_id.contains("PhysicalDrive") {
+            if !is_physical_drive(device_id) {
                 continue;
             }
 
@@ -864,7 +955,6 @@ mod windows_parse {
     /// Extract VID and PID from a Windows PNPDeviceID string.
     ///
     /// Format: `USB\VID_0781&PID_5581\AA01234567890`
-    #[allow(dead_code)]
     pub(super) fn parse_vid_pid_from_pnp(pnp: &str) -> (Option<u16>, Option<u16>) {
         let upper = pnp.to_uppercase();
 
@@ -889,7 +979,7 @@ mod windows_parse {
 }
 
 // ---------------------------------------------------------------------------
-// Windows implementation — OS-dependent portion (shells out to wmic).
+// Windows implementation — OS-dependent portion.
 // Gated on target_os so it only compiles on Windows.
 // ---------------------------------------------------------------------------
 
@@ -899,62 +989,58 @@ mod windows {
     use super::*;
 
     pub(super) fn enumerate() -> Vec<DriveInfo> {
-        let wmic_disks = query_wmic_usb_disks();
-        if wmic_disks.is_empty() {
-            return Vec::new();
-        }
+        query_usb_disks()
+            .iter()
+            .filter(|disk| disk.size_bytes > 0)
+            .map(|disk| {
+                let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+                let usb_info = UsbInfo {
+                    vendor_id: disk.vendor_id.unwrap_or(0),
+                    product_id: disk.product_id.unwrap_or(0),
+                    manufacturer: None,
+                    product: non_empty(&disk.model),
+                    serial: non_empty(&disk.serial),
+                    speed: None,
+                };
+                let short_name = disk
+                    .device_id
+                    .split('\\')
+                    .next_back()
+                    .unwrap_or(&disk.device_id);
 
-        let mut drives = Vec::new();
-
-        for disk in &wmic_disks {
-            if disk.size_bytes == 0 {
-                continue;
-            }
-
-            let size_gb = disk.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-
-            let usb_info = UsbInfo {
-                vendor_id: disk.vendor_id.unwrap_or(0),
-                product_id: disk.product_id.unwrap_or(0),
-                manufacturer: None,
-                product: if disk.model.is_empty() {
-                    None
-                } else {
-                    Some(disk.model.clone())
-                },
-                serial: if disk.serial.is_empty() {
-                    None
-                } else {
-                    Some(disk.serial.clone())
-                },
-                speed: None,
-            };
-
-            let short_name = disk
-                .device_id
-                .split('\\')
-                .next_back()
-                .unwrap_or(&disk.device_id);
-            let name = build_display_name(&usb_info, short_name);
-
-            let drive = DriveInfo::with_constraints(
-                name,
-                disk.device_id.clone(),
-                size_gb,
-                disk.device_id.clone(),
-                false,
-                false,
-            )
-            .with_usb_info(usb_info);
-
-            drives.push(drive);
-        }
-
-        drives
+                DriveInfo::with_constraints(
+                    build_display_name(&usb_info, short_name),
+                    disk.device_id.clone(),
+                    disk.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    disk.device_id.clone(),
+                    false,
+                    false,
+                )
+                .with_usb_info(usb_info)
+            })
+            .collect()
     }
 
-    fn query_wmic_usb_disks() -> Vec<WmicDisk> {
-        let output = std::process::Command::new("wmic")
+    /// USB disks from CIM through PowerShell; `wmic` (removed from current
+    /// Windows 11) is only tried when PowerShell cannot be run.
+    fn query_usb_disks() -> Vec<WmicDisk> {
+        let powershell = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_DiskDrive -Filter \"InterfaceType='USB'\" | \
+                 Select-Object DeviceID,Size,Model,SerialNumber,PNPDeviceID | \
+                 ConvertTo-Json -Compress",
+            ])
+            .output();
+        if let Ok(out) = powershell
+            && out.status.success()
+        {
+            return parse_cim_json(&String::from_utf8_lossy(&out.stdout));
+        }
+
+        std::process::Command::new("wmic")
             .args([
                 "diskdrive",
                 "where",
@@ -963,804 +1049,12 @@ mod windows {
                 "DeviceID,Size,Model,SerialNumber,PNPDeviceID",
                 "/format:csv",
             ])
-            .output();
-        let Ok(out) = output else {
-            eprintln!("[drive_detection] wmic query failed");
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        parse_wmic_csv(&text)
+            .output()
+            .map(|out| parse_wmic_csv(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use super::macos_parse::*;
-    use super::windows_parse::*;
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    use std::collections::HashMap;
-    #[cfg(target_os = "linux")]
-    use std::path::Path;
-
-    // ── Linux helpers ─────────────────────────────────────────────────────────
-
-    #[cfg(target_os = "linux")]
-    macro_rules! skip_device_tests {
-        ($( $name:ident : $device:literal => $expected:expr ),+ $(,)?) => {
-            $(
-                #[cfg(target_os = "linux")]
-                #[test]
-                fn $name() {
-                    assert_eq!(linux::should_skip_device($device), $expected,
-                        "should_skip_device({:?}) should be {}", $device, $expected);
-                }
-            )+
-        };
-    }
-
-    #[cfg(target_os = "linux")]
-    skip_device_tests! {
-        test_skip_loop_devices_loop0:  "loop0"  => true,
-        test_skip_loop_devices_loop1:  "loop1"  => true,
-        test_skip_nvme_devices:        "nvme0n1" => true,
-        test_skip_ram_devices:         "ram0"   => true,
-        test_skip_dm_devices:          "dm-0"   => true,
-        test_skip_optical_drives:      "sr0"    => true,
-        test_skip_empty_name:          ""       => true,
-        test_allow_sata_usb_sda:       "sda"    => false,
-        test_allow_sata_usb_sdb:       "sdb"    => false,
-        test_allow_sata_usb_sdc:       "sdc"    => false,
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_sysfs_u64_valid() {
-        let path = std::env::temp_dir().join("fk_sysfs_u64_test.txt");
-        std::fs::write(&path, "1953525168\n").unwrap();
-        assert_eq!(linux::read_sysfs_u64(&path), Some(1953525168u64));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_sysfs_u64_invalid() {
-        let path = std::env::temp_dir().join("fk_sysfs_invalid.txt");
-        std::fs::write(&path, "not_a_number\n").unwrap();
-        assert_eq!(linux::read_sysfs_u64(&path), None);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_sysfs_u64_missing_file() {
-        assert_eq!(
-            linux::read_sysfs_u64(Path::new("/nonexistent/sysfs/file")),
-            None
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_mount_point_exact_device() {
-        let mut mounts = HashMap::new();
-        mounts.insert("sdb".to_string(), "/media/usb".to_string());
-        assert_eq!(
-            linux::find_mount_point("sdb", &mounts),
-            Some("/media/usb".to_string())
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_mount_point_partition() {
-        let mut mounts = HashMap::new();
-        mounts.insert("sdb1".to_string(), "/media/usb".to_string());
-        assert_eq!(
-            linux::find_mount_point("sdb", &mounts),
-            Some("/media/usb".to_string())
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_mount_point_not_found() {
-        assert_eq!(linux::find_mount_point("sdb", &HashMap::new()), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_mount_point_different_device_not_matched() {
-        let mut mounts = HashMap::new();
-        mounts.insert("sdc1".to_string(), "/media/other".to_string());
-        assert_eq!(linux::find_mount_point("sdb", &mounts), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_usb_sysfs_dir_stops_at_sys_root() {
-        assert!(linux::find_usb_sysfs_dir(Path::new("/sys")).is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_usb_sysfs_dir_no_id_vendor_in_tmp() {
-        // A plain temp dir has no idVendor — should return None.
-        let dir = std::env::temp_dir().join("fk_no_id_vendor");
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(linux::find_usb_sysfs_dir(&dir).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_usb_sysfs_dir_finds_id_vendor_in_dir() {
-        let dir = std::env::temp_dir().join("fk_usb_test_direct");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("idVendor"), "0781\n").unwrap();
-        assert_eq!(linux::find_usb_sysfs_dir(&dir), Some(dir.clone()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_usb_sysfs_dir_finds_id_vendor_in_parent() {
-        // Simulate: usb_dev_dir/idVendor exists, block device is a child subdir.
-        let base = std::env::temp_dir().join("fk_usb_test_parent");
-        let child = base.join("child_block");
-        std::fs::create_dir_all(&child).unwrap();
-        std::fs::write(base.join("idVendor"), "0781\n").unwrap();
-        assert_eq!(linux::find_usb_sysfs_dir(&child), Some(base.clone()));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_usb_info_from_sysfs_all_fields() {
-        let dir = std::env::temp_dir().join("fk_usb_info_all");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("idVendor"), "0781\n").unwrap();
-        std::fs::write(dir.join("idProduct"), "5581\n").unwrap();
-        std::fs::write(dir.join("manufacturer"), "SanDisk\n").unwrap();
-        std::fs::write(dir.join("product"), "Ultra\n").unwrap();
-        std::fs::write(dir.join("serial"), "SN123\n").unwrap();
-        std::fs::write(dir.join("speed"), "5000\n").unwrap();
-
-        let info = linux::read_usb_info_from_sysfs(&dir);
-        assert_eq!(info.vendor_id, 0x0781);
-        assert_eq!(info.product_id, 0x5581);
-        assert_eq!(info.manufacturer.as_deref(), Some("SanDisk"));
-        assert_eq!(info.product.as_deref(), Some("Ultra"));
-        assert_eq!(info.serial.as_deref(), Some("SN123"));
-        assert_eq!(info.speed.as_deref(), Some("SuperSpeed (5 Gbps)"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_usb_info_from_sysfs_missing_optional_fields() {
-        // Only vendor/product IDs present; strings and speed are absent.
-        let dir = std::env::temp_dir().join("fk_usb_info_minimal");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("idVendor"), "1234\n").unwrap();
-        std::fs::write(dir.join("idProduct"), "abcd\n").unwrap();
-
-        let info = linux::read_usb_info_from_sysfs(&dir);
-        assert_eq!(info.vendor_id, 0x1234);
-        assert_eq!(info.product_id, 0xabcd);
-        assert!(info.manufacturer.is_none());
-        assert!(info.product.is_none());
-        assert!(info.serial.is_none());
-        assert!(info.speed.is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_usb_info_from_sysfs_empty_string_fields() {
-        // Files exist but contain only whitespace — should be treated as None.
-        let dir = std::env::temp_dir().join("fk_usb_info_empty_str");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("idVendor"), "0781\n").unwrap();
-        std::fs::write(dir.join("idProduct"), "5581\n").unwrap();
-        std::fs::write(dir.join("manufacturer"), "   \n").unwrap();
-        std::fs::write(dir.join("product"), "\n").unwrap();
-
-        let info = linux::read_usb_info_from_sysfs(&dir);
-        assert!(info.manufacturer.is_none());
-        assert!(info.product.is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_sysfs_speed_all_variants() {
-        // Verify all known speed strings round-trip correctly.
-        assert_eq!(linux::sysfs_speed_string("1.5"), "Low Speed (1.5 Mbps)");
-        assert_eq!(linux::sysfs_speed_string("12"), "Full Speed (12 Mbps)");
-        assert_eq!(linux::sysfs_speed_string("480"), "High Speed (480 Mbps)");
-        assert_eq!(linux::sysfs_speed_string("5000"), "SuperSpeed (5 Gbps)");
-        assert_eq!(linux::sysfs_speed_string("10000"), "SuperSpeed+ (10 Gbps)");
-        assert_eq!(linux::sysfs_speed_string("20000"), "SuperSpeed+ (20 Gbps)");
-        assert_eq!(linux::sysfs_speed_string("999"), "999 Mbps");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_sysfs_speed_trims_whitespace() {
-        assert_eq!(
-            linux::sysfs_speed_string("  480  "),
-            "High Speed (480 Mbps)"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_parse_hex_u16_bare() {
-        assert_eq!(linux::parse_hex_u16("0781"), Some(0x0781));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_parse_hex_u16_with_prefix() {
-        assert_eq!(linux::parse_hex_u16("0x5581"), Some(0x5581));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_parse_hex_u16_overflow() {
-        // 0x10000 does not fit in u16
-        assert!(linux::parse_hex_u16("10000").is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_parse_hex_u16_invalid() {
-        assert!(linux::parse_hex_u16("zzzz").is_none());
-        assert!(linux::parse_hex_u16("").is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_mount_point_p_partition_suffix() {
-        // e.g. mmcblk0p1 style (though we skip mmcblk, this tests the logic)
-        let mut mounts = HashMap::new();
-        mounts.insert("sdap1".to_string(), "/media/card".to_string());
-        assert_eq!(
-            linux::find_mount_point("sda", &mounts),
-            Some("/media/card".to_string())
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_find_mount_point_multiple_partitions_returns_first_match() {
-        let mut mounts = HashMap::new();
-        // Insert in a deterministic way — HashMap iteration is unordered,
-        // but find_mount_point returns the first prefix match it finds.
-        // We just verify it returns *one* of the valid mount points.
-        mounts.insert("sdb1".to_string(), "/media/part1".to_string());
-        let result = linux::find_mount_point("sdb", &mounts);
-        assert!(result.is_some());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_device_has_system_mount_on_partition() {
-        let mut mounts = HashMap::new();
-        mounts.insert("sdb1".to_string(), "/".to_string());
-        mounts.insert("sdc1".to_string(), "/media/usb".to_string());
-
-        assert!(linux::device_has_system_mount("sdb", &mounts));
-        assert!(!linux::device_has_system_mount("sdc", &mounts));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_proc_mounts_does_not_panic() {
-        let _ = linux::read_proc_mounts();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_read_proc_mounts_parses_dev_entries() {
-        // Write a synthetic mounts file and verify parsing.
-        let path = std::env::temp_dir().join("fk_proc_mounts_test");
-        std::fs::write(
-            &path,
-            "/dev/sdb1 /media/usb vfat rw 0 0\n\
-             /dev/sda1 / ext4 rw 0 0\n\
-             tmpfs /tmp tmpfs rw 0 0\n",
-        )
-        .unwrap();
-        // We can't inject the path into read_proc_mounts, but we can verify
-        // parse logic directly via find_mount_point on a hand-built map.
-        let mut map = HashMap::new();
-        map.insert("sdb1".to_string(), "/media/usb".to_string());
-        assert_eq!(
-            linux::find_mount_point("sdb", &map),
-            Some("/media/usb".to_string())
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    // ── macOS system_profiler parser ─────────────────────────────────────────
-
-    #[test]
-    fn test_parse_system_profiler_single_device() {
-        let json = r#"{
-  "SPUSBDataType": [
-    {
-      "_items": [
-        {
-          "_name": "Ultra",
-          "manufacturer": "SanDisk",
-          "vendor_id": "0x0781",
-          "product_id": "0x5581",
-          "serial_num": "AA01234567890",
-          "device_speed": "high_speed"
-        }
-      ]
-    }
-  ]
-}"#;
-        let devices = parse_system_profiler_json(json);
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].vendor_id, Some(0x0781));
-        assert_eq!(devices[0].product_id, Some(0x5581));
-        assert_eq!(devices[0].serial.as_deref(), Some("AA01234567890"));
-        assert_eq!(devices[0].manufacturer.as_deref(), Some("SanDisk"));
-        assert_eq!(devices[0].product.as_deref(), Some("Ultra"));
-        assert_eq!(devices[0].speed.as_deref(), Some("High Speed (480 Mbps)"));
-    }
-
-    #[test]
-    fn test_parse_system_profiler_multiple_devices() {
-        let json = r#"{
-  "SPUSBDataType": [
-    {
-      "_items": [
-        {
-          "_name": "Ultra",
-          "vendor_id": "0x0781",
-          "product_id": "0x5581",
-          "serial_num": "SN001"
-        },
-        {
-          "_name": "DataTraveler",
-          "vendor_id": "0x0951",
-          "product_id": "0x1666",
-          "serial_num": "SN002"
-        }
-      ]
-    }
-  ]
-}"#;
-        let devices = parse_system_profiler_json(json);
-        assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].vendor_id, Some(0x0781));
-        assert_eq!(devices[1].vendor_id, Some(0x0951));
-    }
-
-    #[test]
-    fn test_parse_system_profiler_empty_items() {
-        let json = r#"{"SPUSBDataType": [{"_items": []}]}"#;
-        let devices = parse_system_profiler_json(json);
-        assert!(devices.is_empty());
-    }
-
-    #[test]
-    fn test_parse_system_profiler_no_usb_data() {
-        let json = r#"{"SPUSBDataType": []}"#;
-        let devices = parse_system_profiler_json(json);
-        assert!(devices.is_empty());
-    }
-
-    #[test]
-    fn test_parse_sp_hex_id_with_prefix() {
-        assert_eq!(parse_sp_hex_id("0x0781"), Some(0x0781));
-    }
-
-    #[test]
-    fn test_parse_sp_hex_id_bare() {
-        assert_eq!(parse_sp_hex_id("0781"), Some(0x0781));
-    }
-
-    #[test]
-    fn test_parse_sp_hex_id_invalid() {
-        assert!(parse_sp_hex_id("zzzz").is_none());
-        assert!(parse_sp_hex_id("").is_none());
-    }
-
-    #[test]
-    fn test_sp_speed_string_all_variants() {
-        assert_eq!(sp_speed_string("low_speed"), "Low Speed (1.5 Mbps)");
-        assert_eq!(sp_speed_string("full_speed"), "Full Speed (12 Mbps)");
-        assert_eq!(sp_speed_string("high_speed"), "High Speed (480 Mbps)");
-        assert_eq!(sp_speed_string("super_speed"), "SuperSpeed (5 Gbps)");
-        assert_eq!(sp_speed_string("super_speed_plus"), "SuperSpeed+ (10 Gbps)");
-        // Unknown variant passes through unchanged.
-        assert_eq!(sp_speed_string("warp_speed"), "warp_speed");
-    }
-
-    #[test]
-    fn test_find_sp_device_by_vid_pid_serial() {
-        let devices = vec![
-            SpUsbDevice {
-                vendor_id: Some(0x0781),
-                product_id: Some(0x5581),
-                serial: Some("SN001".to_string()),
-                manufacturer: Some("SanDisk".to_string()),
-                product: Some("Ultra".to_string()),
-                speed: None,
-            },
-            SpUsbDevice {
-                vendor_id: Some(0x0951),
-                product_id: Some(0x1666),
-                serial: Some("SN002".to_string()),
-                manufacturer: Some("Kingston".to_string()),
-                product: Some("DataTraveler".to_string()),
-                speed: None,
-            },
-        ];
-
-        let found = find_sp_device(&devices, Some(0x0781), Some(0x5581), Some("SN001"));
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().manufacturer.as_deref(), Some("SanDisk"));
-    }
-
-    #[test]
-    fn test_find_sp_device_by_vid_pid_only() {
-        let devices = vec![SpUsbDevice {
-            vendor_id: Some(0x0781),
-            product_id: Some(0x5581),
-            serial: None,
-            manufacturer: Some("SanDisk".to_string()),
-            product: Some("Ultra".to_string()),
-            speed: None,
-        }];
-
-        // No serial provided — should still match on VID+PID.
-        let found = find_sp_device(&devices, Some(0x0781), Some(0x5581), None);
-        assert!(found.is_some());
-    }
-
-    #[test]
-    fn test_find_sp_device_wrong_serial_falls_back_to_vid_pid() {
-        let devices = vec![SpUsbDevice {
-            vendor_id: Some(0x0781),
-            product_id: Some(0x5581),
-            serial: Some("CORRECT".to_string()),
-            manufacturer: Some("SanDisk".to_string()),
-            product: Some("Ultra".to_string()),
-            speed: None,
-        }];
-
-        // Wrong serial but same VID+PID → falls through to VID+PID match.
-        let found = find_sp_device(&devices, Some(0x0781), Some(0x5581), Some("WRONG"));
-        assert!(found.is_some());
-    }
-
-    #[test]
-    fn test_find_sp_device_no_match() {
-        let devices = vec![SpUsbDevice {
-            vendor_id: Some(0x0781),
-            product_id: Some(0x5581),
-            serial: None,
-            manufacturer: None,
-            product: None,
-            speed: None,
-        }];
-
-        // Different VID/PID — must not match.
-        let found = find_sp_device(&devices, Some(0x1234), Some(0xabcd), None);
-        assert!(found.is_none());
-    }
-
-    #[test]
-    fn test_find_sp_device_none_vid_returns_none() {
-        let devices = vec![SpUsbDevice {
-            vendor_id: Some(0x0781),
-            product_id: Some(0x5581),
-            serial: None,
-            manufacturer: None,
-            product: None,
-            speed: None,
-        }];
-
-        // vid=None means we cannot correlate — must return None.
-        let found = find_sp_device(&devices, None, Some(0x5581), None);
-        assert!(found.is_none());
-    }
-
-    #[test]
-    fn test_json_str_value_present() {
-        let block = r#""manufacturer": "SanDisk", "product_id": "0x5581""#;
-        assert_eq!(
-            json_str_value(block, "manufacturer"),
-            Some("SanDisk".to_string())
-        );
-    }
-
-    #[test]
-    fn test_json_str_value_missing_key() {
-        let block = r#""other": "value""#;
-        assert!(json_str_value(block, "manufacturer").is_none());
-    }
-
-    #[test]
-    fn test_json_str_value_non_string_value() {
-        // Numeric value — not a quoted string, should return None.
-        let block = r#""count": 42"#;
-        assert!(json_str_value(block, "count").is_none());
-    }
-
-    // ── macOS plist parser (already inlined above) ────────────────────────────
-
-    #[test]
-    fn test_parse_plist_string_array_whole_disks() {
-        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "">
-<plist version="1.0">
-<dict>
-    <key>AllDisksAndPartitions</key>
-    <array/>
-    <key>WholeDisks</key>
-    <array>
-        <string>disk2</string>
-        <string>disk3</string>
-    </array>
-</dict>
-</plist>"#;
-        let result = parse_plist_string_array(plist, "WholeDisks");
-        assert_eq!(result, vec!["disk2", "disk3"]);
-    }
-
-    #[test]
-    fn test_parse_plist_string_array_missing_key() {
-        let plist = "<plist><dict><key>Other</key><array/></dict></plist>";
-        assert!(parse_plist_string_array(plist, "WholeDisks").is_empty());
-    }
-
-    #[test]
-    fn test_parse_disk_info_plist_whole_removable() {
-        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0">
-<dict>
-    <key>WholeDisk</key><true/>
-    <key>RemovableMediaOrExternalDevice</key><true/>
-    <key>ReadOnly</key><false/>
-    <key>TotalSize</key><integer>32017047552</integer>
-    <key>MountPoint</key><string>/Volumes/SANDISK</string>
-    <key>USBVendorID</key><integer>1921</integer>
-    <key>USBProductID</key><integer>21889</integer>
-    <key>USBSerialNumber</key><string>AA01234567890</string>
-</dict>
-</plist>"#;
-        let info = parse_disk_info_plist(plist, "disk2").unwrap();
-        assert!(info.whole_disk);
-        assert!(info.removable);
-        assert!(!info.read_only);
-        assert_eq!(info.size_bytes, 32017047552);
-        assert_eq!(info.mount_point.as_deref(), Some("/Volumes/SANDISK"));
-        assert_eq!(info.usb_vendor_id, Some(1921));
-        assert_eq!(info.usb_product_id, Some(21889));
-        assert_eq!(info.usb_serial.as_deref(), Some("AA01234567890"));
-    }
-
-    #[test]
-    fn test_parse_disk_info_plist_not_whole_disk() {
-        let plist = r#"<plist version="1.0"><dict>
-            <key>WholeDisk</key><false/>
-            <key>RemovableMediaOrExternalDevice</key><true/>
-            <key>TotalSize</key><integer>16000000000</integer>
-        </dict></plist>"#;
-        let info = parse_disk_info_plist(plist, "disk2s1").unwrap();
-        assert!(!info.whole_disk);
-    }
-
-    #[test]
-    fn test_parse_disk_info_plist_zero_size_returns_none() {
-        let plist = r#"<plist version="1.0"><dict>
-            <key>WholeDisk</key><true/>
-            <key>TotalSize</key><integer>0</integer>
-        </dict></plist>"#;
-        assert!(parse_disk_info_plist(plist, "disk2").is_none());
-    }
-
-    #[test]
-    fn test_extract_integer_from_integer_tag() {
-        assert_eq!(extract_integer("<integer>12345</integer>"), Some(12345));
-    }
-
-    #[test]
-    fn test_extract_integer_from_real_tag() {
-        assert_eq!(
-            extract_integer("<real>32017047552.0</real>"),
-            Some(32017047552)
-        );
-    }
-
-    #[test]
-    fn test_extract_string_tag() {
-        assert_eq!(
-            extract_string("<string>/Volumes/USB</string>"),
-            Some("/Volumes/USB".to_string())
-        );
-    }
-
-    // ── Windows wmic parser ───────────────────────────────────────────────────
-
-    #[test]
-    fn test_parse_wmic_csv_basic() {
-        let csv = "\r\nNode,DeviceID,Model,PNPDeviceID,SerialNumber,Size\r\n\
-            MYPC,\\\\.\\PhysicalDrive1,SanDisk Ultra,USB\\VID_0781&PID_5581\\AA0123,AA0123,32017047552\r\n";
-        let disks = parse_wmic_csv(csv);
-        assert_eq!(disks.len(), 1);
-        assert!(disks[0].device_id.contains("PhysicalDrive1"));
-        assert_eq!(disks[0].size_bytes, 32017047552);
-        assert_eq!(disks[0].serial, "AA0123");
-        assert_eq!(disks[0].vendor_id, Some(0x0781));
-        assert_eq!(disks[0].product_id, Some(0x5581));
-    }
-
-    #[test]
-    fn test_parse_wmic_csv_multiple_disks() {
-        let csv = "Node,DeviceID,Model,PNPDeviceID,SerialNumber,Size\r\n\
-            PC,\\\\.\\PhysicalDrive1,SanDisk Ultra,USB\\VID_0781&PID_5581\\SN1,SN1,32017047552\r\n\
-            PC,\\\\.\\PhysicalDrive2,Kingston DT,USB\\VID_0951&PID_1666\\SN2,SN2,16000000000\r\n";
-        let disks = parse_wmic_csv(csv);
-        assert_eq!(disks.len(), 2);
-        assert_eq!(disks[0].vendor_id, Some(0x0781));
-        assert_eq!(disks[1].vendor_id, Some(0x0951));
-    }
-
-    #[test]
-    fn test_parse_wmic_csv_zero_size_included() {
-        // Zero-size entries are included by parse_wmic_csv; enumerate() filters them.
-        let csv = "Node,DeviceID,Model,PNPDeviceID,SerialNumber,Size\r\n\
-            PC,\\\\.\\PhysicalDrive1,Unknown,USB\\VID_1234&PID_5678\\SN,,0\r\n";
-        let disks = parse_wmic_csv(csv);
-        assert_eq!(disks.len(), 1);
-        assert_eq!(disks[0].size_bytes, 0);
-    }
-
-    #[test]
-    fn test_parse_wmic_csv_empty() {
-        assert!(parse_wmic_csv("").is_empty());
-    }
-
-    #[test]
-    fn test_parse_wmic_csv_header_only() {
-        let csv = "Node,DeviceID,Model,PNPDeviceID,SerialNumber,Size\r\n";
-        assert!(parse_wmic_csv(csv).is_empty());
-    }
-
-    #[test]
-    fn test_parse_wmic_csv_skips_non_physical() {
-        let csv = "Node,DeviceID,Model,PNPDeviceID,SerialNumber,Size\r\n\
-            MYPC,\\\\.\\CDROM0,Some CD Drive,,,\r\n";
-        assert!(parse_wmic_csv(csv).is_empty());
-    }
-
-    #[test]
-    fn test_parse_wmic_csv_missing_pnp_column_still_parses() {
-        // Older wmic versions may omit PNPDeviceID — VID/PID should be None.
-        let csv = "Node,DeviceID,Model,SerialNumber,Size\r\n\
-            PC,\\\\.\\PhysicalDrive1,SanDisk,SN1,32017047552\r\n";
-        let disks = parse_wmic_csv(csv);
-        assert_eq!(disks.len(), 1);
-        assert_eq!(disks[0].vendor_id, None);
-        assert_eq!(disks[0].product_id, None);
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_standard() {
-        let (vid, pid) = parse_vid_pid_from_pnp("USB\\VID_0781&PID_5581\\AA01234567890");
-        assert_eq!(vid, Some(0x0781));
-        assert_eq!(pid, Some(0x5581));
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_lowercase() {
-        // Windows PNPDeviceID is case-insensitive — we uppercase internally.
-        let (vid, pid) = parse_vid_pid_from_pnp("usb\\vid_0781&pid_5581\\SN");
-        assert_eq!(vid, Some(0x0781));
-        assert_eq!(pid, Some(0x5581));
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_empty() {
-        let (vid, pid) = parse_vid_pid_from_pnp("");
-        assert_eq!(vid, None);
-        assert_eq!(pid, None);
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_no_pid() {
-        // Malformed: has VID but no PID.
-        let (vid, pid) = parse_vid_pid_from_pnp("USB\\VID_0781\\SN");
-        assert_eq!(vid, Some(0x0781));
-        assert_eq!(pid, None);
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_no_vid() {
-        // No VID at all.
-        let (vid, pid) = parse_vid_pid_from_pnp("USB\\PID_5581\\SN");
-        assert_eq!(vid, None);
-        assert_eq!(pid, Some(0x5581));
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_non_usb_path() {
-        // Non-USB PNP path — no VID/PID markers.
-        let (vid, pid) = parse_vid_pid_from_pnp("SCSI\\DISK&VEN_WDC&PROD_WD10EZEX");
-        assert_eq!(vid, None);
-        assert_eq!(pid, None);
-    }
-
-    #[test]
-    fn test_parse_vid_pid_from_pnp_ffff_values() {
-        let (vid, pid) = parse_vid_pid_from_pnp("USB\\VID_FFFF&PID_FFFF\\SN");
-        assert_eq!(vid, Some(0xFFFF));
-        assert_eq!(pid, Some(0xFFFF));
-    }
-
-    // ── Shared helpers ────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_build_display_name_with_label() {
-        let info = crate::domain::drive_info::UsbInfo {
-            vendor_id: 0x0781,
-            product_id: 0x5581,
-            manufacturer: Some("SanDisk".into()),
-            product: Some("Ultra".into()),
-            serial: None,
-            speed: None,
-        };
-        assert_eq!(build_display_name(&info, "sdb"), "SanDisk Ultra (sdb)");
-    }
-
-    #[test]
-    fn test_build_display_name_vid_pid_fallback() {
-        let info = crate::domain::drive_info::UsbInfo {
-            vendor_id: 0x1234,
-            product_id: 0xabcd,
-            manufacturer: None,
-            product: None,
-            serial: None,
-            speed: None,
-        };
-        // VID:PID label → falls back to just dev_name
-        assert_eq!(build_display_name(&info, "sdb"), "sdb");
-    }
-
-    #[test]
-    fn test_build_display_name_product_only() {
-        let info = crate::domain::drive_info::UsbInfo {
-            vendor_id: 0x0781,
-            product_id: 0x5581,
-            manufacturer: None,
-            product: Some("Ultra".into()),
-            serial: None,
-            speed: None,
-        };
-        assert_eq!(build_display_name(&info, "sdb"), "Ultra (sdb)");
-    }
-
-    #[test]
-    fn test_load_drives_sync_returns_vec() {
-        // Smoke test: must not panic and must return a Vec (possibly empty).
-        let drives = load_drives_sync();
-        let _ = drives;
-    }
-}
+#[path = "drive_detection_tests.rs"]
+mod tests;

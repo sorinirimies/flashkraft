@@ -22,10 +22,8 @@ use std::path::PathBuf;
 pub async fn select_image_file(start_dir: Option<PathBuf>) -> Option<PathBuf> {
     let mut dialog = AsyncFileDialog::new()
         .set_title("Select Image File")
-        .add_filter(
-            "Image Files",
-            &["img", "iso", "dmg", "zip", "gz", "xz", "raw"],
-        );
+        // Raw images only: compressed files and virtual disks are not unpacked.
+        .add_filter("Disk Images", flashkraft_core::IMAGE_EXTENSIONS);
 
     if let Some(dir) = start_dir.filter(|d| d.is_dir()) {
         dialog = dialog.set_directory(dir);

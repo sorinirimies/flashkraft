@@ -1,8 +1,7 @@
 //! TUI Flash Runner
 //!
-//! Provides a Tokio-task-based flash operation that mirrors the logic in
-//! the Iced `flash_subscription` module but uses [`tokio::sync::mpsc`] channels
-//! instead of Iced subscriptions, making it suitable for the Ratatui TUI.
+//! Runs a single-drive flash as a Tokio task and forwards its updates over a
+//! [`tokio::sync::mpsc`] channel that the TUI's event loop drains each tick.
 //!
 //! ## Architecture
 //!
@@ -14,15 +13,8 @@
 //!        └── FlashEvent (= FlashUpdate) over tokio unbounded channel
 //! ```
 //!
-//! The pipeline runs entirely in-process; no child process, no pkexec.
-//!
-//! ## Privilege model
-//!
-//! The installed binary is **setuid-root** (`chmod u+s /usr/bin/flashkraft-tui`).
-//! `main.rs` captures the real (unprivileged) UID at startup via
-//! [`flashkraft_core::flash_helper::set_real_uid`].  The pipeline calls
-//! `seteuid(0)` only for the instant needed to open the block device, then
-//! immediately drops back to the real UID.
+//! The pipeline runs in this process. Root is only used for single device
+//! operations — see `flashkraft_core::flash_helper` for the privilege model.
 
 use std::{
     path::PathBuf,
@@ -143,11 +135,10 @@ mod tests {
     // ── CoreFlashEvent → FlashEvent mapping ──────────────────────────────────
 
     #[test]
-    fn core_event_stage_maps_to_message() {
+    fn core_event_stage_stays_a_typed_stage() {
         use flashkraft_core::flash_helper::{FlashEvent as CoreFlashEvent, FlashStage};
-        let label = FlashStage::Writing.to_string();
         let update = FlashUpdate::from(CoreFlashEvent::Stage(FlashStage::Writing));
-        assert!(matches!(update, FlashUpdate::Message(s) if s == label));
+        assert_eq!(update, FlashUpdate::Stage(FlashStage::Writing));
     }
 
     #[test]

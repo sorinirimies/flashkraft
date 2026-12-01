@@ -65,7 +65,7 @@ pub(in crate::ui) fn render_confirm_flash(
 
     // Main warning text — image name and size on separate lines so long
     // filenames never cause wrapping.
-    let text = vec![
+    let mut text = vec![
         Line::from(""),
         Line::from(vec![Span::styled(
             "  \u{26a0}   ALL DATA ON THE TARGET DRIVE WILL BE ERASED",
@@ -112,6 +112,17 @@ pub(in crate::ui) fn render_confirm_flash(
             Span::styled(" to cancel.", Style::default().fg(pal.muted)),
         ]),
     ];
+
+    // A caution about the image itself goes right under the target.
+    if let Some(warning) = &app.image_warning {
+        text.insert(
+            7,
+            Line::from(vec![
+                Span::styled("  Note:    ", Style::default().fg(pal.muted)),
+                Span::styled(warning.clone(), Style::default().fg(pal.warning)),
+            ]),
+        );
+    }
 
     let para = Paragraph::new(text)
         .block(

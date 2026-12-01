@@ -37,7 +37,6 @@ tui-spinner   = { workspace = true }
 # ── Storage / persistence ─────────────────────────────────────────────────────
 serde      = { workspace = true }
 serde_json = { workspace = true }
-dirs       = { workspace = true }
 
 # ── Update checker (crates.io) ────────────────────────────────────────────────
 reqwest    = { workspace = true }
@@ -69,8 +68,6 @@ winres = "0.1"
 [dev-dependencies]
 tempfile = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-nix = { workspace = true }
 
 # ── Examples ──────────────────────────────────────────────────────────────────
 # These examples launch a full Iced GUI window and must not be executed as

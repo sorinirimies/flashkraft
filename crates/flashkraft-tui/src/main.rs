@@ -13,7 +13,10 @@
 //! `flashkraft_core::flash_helper::initialize_privileges`.
 
 fn main() -> anyhow::Result<()> {
-    flashkraft_core::flash_helper::initialize_privileges(true).map_err(anyhow::Error::msg)?;
+    // Demo mode never opens a device, so it must not ask for a password.
+    let may_escalate = !flashkraft_core::commands::demo::is_demo();
+    flashkraft_core::flash_helper::initialize_privileges(may_escalate)
+        .map_err(anyhow::Error::msg)?;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

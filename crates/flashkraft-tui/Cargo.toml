@@ -22,7 +22,6 @@ path = "src/main.rs"
 [dependencies]
 # ── Shared core ───────────────────────────────────────────────────────────────
 flashkraft-core = { workspace = true }
-nix             = { workspace = true }
 
 # ── TUI framework ─────────────────────────────────────────────────────────────
 ratatui            = { workspace = true }

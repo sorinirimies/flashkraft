@@ -223,7 +223,6 @@ fn print_event(event: &FlashEvent) {
             );
         }
         FlashEvent::VerifyProgress {
-            phase,
             bytes_read,
             total_bytes,
             speed_mb_s,
@@ -236,7 +235,7 @@ fn print_event(event: &FlashEvent) {
             let bar = progress_bar(pct);
             println!(
                 "  {GREEN}[VERIFY  ]{RESET}  {bar} {pct:>3}%  \
-                 [{phase}]  {bytes_read}/{total_bytes} bytes  \
+                 {bytes_read}/{total_bytes} bytes  \
                  @ {speed_mb_s:.1} MB/s"
             );
         }

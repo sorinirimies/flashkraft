@@ -11,343 +11,376 @@
 //!
 //! ## Design
 //!
-//! Instead, only the raw-device write itself is escalated, via a **separate,
-//! short-lived, non-interactive child process**:
+//! Only the raw-device write is escalated, via a **separate, short-lived,
+//! non-interactive child process**:
 //!
 //! ```text
 //!  unprivileged GUI (this process, keeps running)
 //!       │
-//!       │ pkexec <self-exe> --flash-write-helper <image> <device>
+//!       │ pkexec <self-exe> --flash-write-helper <image> <device>...
 //!       ▼
-//!  privileged helper (root, no UI, no D-Bus, exits when done)
-//!       │  one JSON `WireUpdate` per line on stdout
+//!  privileged helper (no UI, no D-Bus, exits when done)
+//!       │  stdout: one JSON `MultiUpdate` per line
+//!       │  stdin : "cancel" — or simply closing it — stops the flash
 //!       ▼
-//!  reader thread → std::sync::mpsc::Receiver<FlashUpdate>
+//!  reader thread → std::sync::mpsc::Receiver<MultiUpdate>
 //! ```
 //!
-//! The helper mode is entered via [`run_if_invoked`], checked at the very top
-//! of `main()` before any UI or privilege-drop machinery runs. The parent
-//! side is [`spawn`], called from `flash_runner::build_flash_stream` only
-//! when [`flashkraft_core::flash_helper::can_escalate_in_process`] is
-//! `false` (i.e. the binary isn't setuid-root and isn't already running as
-//! root).
+//! One helper flashes every drive of a batch, so the user is asked for a
+//! password once.
 //!
-//! Cancellation is handled by killing the child process outright — there is
-//! no live cancel signal plumbed through pkexec, so a cancelled flash simply
-//! terminates the helper.
+//! ## What the helper refuses
+//!
+//! The helper takes its image and devices from the command line, so it
+//! trusts nothing about them ([`run`]):
+//!
+//! - it only runs when **started by root** (`pkexec`/`sudo`). A setuid-root
+//!   `flashkraft` run by a normal user is *not* that, so the flag cannot be
+//!   used to borrow the setuid bit;
+//! - it drops to the calling user (`PKEXEC_UID`/`SUDO_UID`) and keeps root
+//!   only for opening device nodes, so the image is read as the caller;
+//! - every device must be one that the helper's **own** drive detection
+//!   finds and that passes the same checks as in the UI — no system drive,
+//!   no read-only medium, large enough, and never a regular file.
+//!
+//! ## Cancellation
+//!
+//! The helper runs as another user, so the GUI cannot signal it. The cancel
+//! request goes down the helper's stdin instead; the helper sets the
+//! pipeline's cancel flag and reports each drive as cancelled only once it
+//! is no longer being written. A GUI that dies closes the pipe, which
+//! cancels too.
 
-use flashkraft_core::FlashUpdate;
-use flashkraft_core::flash_helper::FlashEvent;
-use serde::{Deserialize, Serialize};
+use flashkraft_core::domain::{ImageInfo, validate_targets};
+use flashkraft_core::multi_flash::{DEFAULT_MAX_PARALLEL, MultiSummary, MultiUpdate};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-const HELPER_FLAG: &str = "--flash-write-helper";
+pub const HELPER_FLAG: &str = "--flash-write-helper";
 
-// ---------------------------------------------------------------------------
-// Wire protocol (JSON Lines over stdout)
-// ---------------------------------------------------------------------------
+/// The line the GUI writes to the helper's stdin to stop the flash.
+const CANCEL_LINE: &str = "cancel";
 
-/// A JSON-serialisable mirror of [`FlashUpdate`].
-///
-/// `FlashUpdate::VerifyProgress::phase` is `&'static str`, which doesn't
-/// round-trip through `serde` deserialisation directly, so the wire type
-/// uses an owned `String` and maps it back to a `'static` literal on the
-/// receiving side.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "t")]
-enum WireUpdate {
-    Progress {
-        progress: f32,
-        bytes_written: u64,
-        speed_mb_s: f32,
-    },
-    VerifyProgress {
-        phase: String,
-        overall: f32,
-        bytes_read: u64,
-        total_bytes: u64,
-        speed_mb_s: f32,
-    },
-    Message {
-        message: String,
-    },
-    Completed,
-    Failed {
-        message: String,
-    },
-}
-
-impl From<&FlashUpdate> for WireUpdate {
-    fn from(update: &FlashUpdate) -> Self {
-        match update {
-            FlashUpdate::Progress {
-                progress,
-                bytes_written,
-                speed_mb_s,
-            } => WireUpdate::Progress {
-                progress: *progress,
-                bytes_written: *bytes_written,
-                speed_mb_s: *speed_mb_s,
-            },
-            FlashUpdate::VerifyProgress {
-                phase,
-                overall,
-                bytes_read,
-                total_bytes,
-                speed_mb_s,
-            } => WireUpdate::VerifyProgress {
-                phase: (*phase).to_string(),
-                overall: *overall,
-                bytes_read: *bytes_read,
-                total_bytes: *total_bytes,
-                speed_mb_s: *speed_mb_s,
-            },
-            FlashUpdate::Message(msg) => WireUpdate::Message {
-                message: msg.clone(),
-            },
-            FlashUpdate::Completed => WireUpdate::Completed,
-            FlashUpdate::Failed(msg) => WireUpdate::Failed {
-                message: msg.clone(),
-            },
-        }
-    }
-}
-
-impl From<WireUpdate> for FlashUpdate {
-    fn from(wire: WireUpdate) -> Self {
-        match wire {
-            WireUpdate::Progress {
-                progress,
-                bytes_written,
-                speed_mb_s,
-            } => FlashUpdate::Progress {
-                progress,
-                bytes_written,
-                speed_mb_s,
-            },
-            WireUpdate::VerifyProgress {
-                phase,
-                overall,
-                bytes_read,
-                total_bytes,
-                speed_mb_s,
-            } => FlashUpdate::VerifyProgress {
-                phase: if phase == "image" { "image" } else { "device" },
-                overall,
-                bytes_read,
-                total_bytes,
-                speed_mb_s,
-            },
-            WireUpdate::Message { message } => FlashUpdate::Message(message),
-            WireUpdate::Completed => FlashUpdate::Completed,
-            WireUpdate::Failed { message } => FlashUpdate::Failed(message),
-        }
-    }
-}
+/// Exit code for a request the helper refused before touching anything.
+const EXIT_REFUSED: i32 = 2;
 
 // ---------------------------------------------------------------------------
 // Child side — entered from `main()` before any UI initialisation
 // ---------------------------------------------------------------------------
 
-/// If this process was invoked as the hidden privileged-helper worker
-/// (`--flash-write-helper <image> <device>`), run the flash pipeline
-/// directly, stream JSON-lines progress on stdout, and return `Some(exit_code)`.
+/// A parsed helper command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperRequest {
+    pub image: PathBuf,
+    pub devices: Vec<String>,
+}
+
+/// Find `--flash-write-helper <image> <device>...` in `args`.
 ///
-/// Returns `None` if the process was invoked normally, in which case the
-/// caller should proceed to start the GUI as usual.
+/// `None` when the flag is absent (a normal GUI start); `Some(Err)` when it
+/// is there without an image and at least one device.
+pub fn parse_args(args: &[String]) -> Option<Result<HelperRequest, String>> {
+    let flag = args.iter().position(|a| a == HELPER_FLAG)?;
+    let rest = &args[flag + 1..];
+    Some(match rest {
+        [image, devices @ ..] if !devices.is_empty() => Ok(HelperRequest {
+            image: PathBuf::from(image),
+            devices: devices.to_vec(),
+        }),
+        _ => Err(format!("{HELPER_FLAG} requires <image> <device>...")),
+    })
+}
+
+/// If this process was invoked as the hidden privileged-helper worker, run
+/// it and return `Some(exit_code)`; `None` for a normal GUI start.
 ///
-/// This never touches iced, D-Bus, or any UI subsystem — it is expected to
-/// run under `pkexec`/`sudo`, fully headless, and exit as soon as the
-/// pipeline finishes.
+/// This never touches iced, D-Bus, or any UI subsystem.
 pub fn run_if_invoked() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
-    let flag_idx = args.iter().position(|a| a == HELPER_FLAG)?;
+    let request = match parse_args(&args)? {
+        Ok(request) => request,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return Some(EXIT_REFUSED);
+        }
+    };
+    let stdout = std::io::stdout();
+    let control = std::io::BufReader::new(std::io::stdin());
+    Some(run(&request, control, &mut stdout.lock()))
+}
 
-    let image = args.get(flag_idx + 1).cloned();
-    let device = args.get(flag_idx + 2).cloned();
-    let (Some(image), Some(device)) = (image, device) else {
-        eprintln!("{HELPER_FLAG} requires <image> <device> arguments");
-        return Some(2);
+/// Check a request against this process's own view of the system.
+///
+/// Returns the image and the device paths to flash, or the reason to refuse.
+pub fn authorize(
+    request: &HelperRequest,
+    drives: &[flashkraft_core::DriveInfo],
+) -> Result<(ImageInfo, Vec<PathBuf>), String> {
+    if !request.image.is_file() {
+        return Err(format!("Image file not found: {}", request.image.display()));
+    }
+    let image = ImageInfo::from_path(request.image.clone());
+    let targets = validate_targets(&image, &request.devices, drives)?;
+    Ok((
+        image,
+        targets
+            .into_iter()
+            .map(|d| PathBuf::from(d.device_path))
+            .collect(),
+    ))
+}
+
+/// Run one helper request: refuse or flash, reporting on `out`.
+///
+/// `control` is the helper's stdin: a `cancel` line, or its end, stops the
+/// flash. Returns the process exit code — `0` only when every drive was
+/// written and verified.
+pub fn run(
+    request: &HelperRequest,
+    control: impl BufRead + Send + 'static,
+    out: &mut impl Write,
+) -> i32 {
+    let refuse = |out: &mut dyn Write, reason: String| {
+        let devices: Vec<PathBuf> = request.devices.iter().map(PathBuf::from).collect();
+        emit(
+            out,
+            &MultiUpdate::Finished(MultiSummary::all_failed(&devices, &reason)),
+        );
+        eprintln!("{reason}");
+        EXIT_REFUSED
     };
 
-    let (tx, rx) = mpsc::channel::<FlashEvent>();
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    std::thread::spawn(move || {
-        flashkraft_core::flash_helper::run_pipeline(&image, &device, tx, cancel);
-    });
-
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    let mut exit_code = 1;
-
-    for event in rx {
-        let is_done = matches!(event, FlashEvent::Done);
-        let is_error = matches!(event, FlashEvent::Error(_));
-        let update = FlashUpdate::from(event);
-        let wire = WireUpdate::from(&update);
-        if let Ok(json) = serde_json::to_string(&wire) {
-            let _ = writeln!(lock, "{json}");
-            let _ = lock.flush();
-        }
-        if is_done {
-            exit_code = 0;
-        } else if is_error {
-            exit_code = 1;
-        }
+    // Before anything else: who started us, and as whom do we work?
+    if let Err(reason) = flashkraft_core::flash_helper::initialize_helper_privileges() {
+        return refuse(out, reason);
     }
+    let drives = flashkraft_core::commands::load_drives_sync();
+    let (image, devices) = match authorize(request, &drives) {
+        Ok(ok) => ok,
+        Err(reason) => return refuse(out, reason),
+    };
 
-    Some(exit_code)
+    let cancel = Arc::new(AtomicBool::new(false));
+    watch_control(control, cancel.clone());
+
+    let updates =
+        flashkraft_core::spawn_multi_flash(&image.path, &devices, DEFAULT_MAX_PARALLEL, cancel);
+    let mut all_ok = false;
+    for update in updates {
+        if let MultiUpdate::Finished(summary) = &update {
+            all_ok = summary.all_ok();
+        }
+        emit(out, &update);
+    }
+    i32::from(!all_ok)
+}
+
+/// Write one update as a JSON line. A reader that went away is not an error
+/// worth acting on: the flash is stopped through `control`, not through this.
+fn emit(out: &mut (impl Write + ?Sized), update: &MultiUpdate) {
+    if let Ok(json) = serde_json::to_string(update) {
+        let _ = writeln!(out, "{json}");
+        let _ = out.flush();
+    }
+}
+
+/// Set `cancel` when `control` says `cancel` or ends.
+fn watch_control(control: impl BufRead + Send + 'static, cancel: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("flashkraft-helper-control".into())
+        .spawn(move || {
+            for line in control.lines() {
+                match line {
+                    Ok(line) if line.trim() == CANCEL_LINE => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            cancel.store(true, Ordering::SeqCst);
+        });
 }
 
 // ---------------------------------------------------------------------------
 // Parent side — spawns the privileged child and bridges its output
 // ---------------------------------------------------------------------------
 
-/// Spawn the privileged helper (via `pkexec`, falling back to `sudo -A` if a
-/// graphical askpass is configured) and return a channel of [`FlashUpdate`]
-/// forwarded from its stdout.
-///
-/// Killing `cancel` (setting it to `true`) terminates the helper process,
-/// which is the only cancellation mechanism available for an escalated
-/// external process.
-pub fn spawn(
-    image_path: &Path,
-    device_path: &Path,
-    cancel: Arc<AtomicBool>,
-) -> Result<mpsc::Receiver<FlashUpdate>, String> {
-    let self_exe =
-        std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
-
-    let mut cmd = if which_exists("pkexec") {
-        Command::new("pkexec")
+/// The command that starts a program as root with a graphical prompt:
+/// `pkexec`, or `sudo -A` when an askpass program is configured.
+fn escalation_command() -> Result<Command, String> {
+    if which_exists("pkexec") {
+        Ok(Command::new("pkexec"))
     } else if which_exists("sudo") && std::env::var_os("SUDO_ASKPASS").is_some() {
         let mut c = Command::new("sudo");
         c.arg("-A");
-        c
+        Ok(c)
     } else {
-        return Err(
-            "Raw devices require root privileges: install FlashKraft setuid-root (just install), \
-             or ensure pkexec is available so it can escalate automatically."
+        Err(
+            "Raw devices require root privileges, and neither pkexec nor sudo with an askpass \
+             program is available to ask for them. Install polkit, or run the terminal version \
+             (flashkraft-tui), which asks through sudo."
                 .to_string(),
-        );
-    };
+        )
+    }
+}
 
-    cmd.arg(&self_exe)
-        .arg(HELPER_FLAG)
-        .arg(image_path)
-        .arg(device_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+/// Start the privileged helper for `devices` and return a channel of the
+/// [`MultiUpdate`]s it reports. The last item is always a
+/// [`MultiUpdate::Finished`] — synthesized here if the helper dies, the
+/// password prompt is dismissed, or its output cannot be read.
+///
+/// Setting `cancel` asks the helper to stop; the channel still ends with the
+/// helper's own `Finished` once the drives are no longer written.
+pub fn spawn(
+    image_path: &Path,
+    devices: &[PathBuf],
+    cancel: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<MultiUpdate>, String> {
+    let self_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
 
+    let mut cmd = escalation_command()?;
+    cmd.arg(&self_exe).arg(HELPER_FLAG).arg(image_path);
+    cmd.args(devices);
+    spawn_command(cmd, devices, cancel)
+}
+
+/// [`spawn`] for an already built command (the seam the tests use).
+fn spawn_command(
+    mut cmd: Command,
+    devices: &[PathBuf],
+    cancel: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<MultiUpdate>, String> {
     let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to launch privileged helper: {e}"))?;
 
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let child = Arc::new(Mutex::new(child));
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        return Err("Failed to connect to the privileged helper".to_string());
+    };
 
-    let (tx, rx) = mpsc::channel::<FlashUpdate>();
+    let (tx, rx) = mpsc::channel::<MultiUpdate>();
+    let finished = Arc::new(AtomicBool::new(false));
 
-    spawn_cancel_watcher(child.clone(), cancel);
+    spawn_cancel_forwarder(stdin, cancel.clone(), finished.clone());
     let stderr_tail = spawn_stderr_drain(stderr);
-    spawn_stdout_reader(child, stdout, tx, stderr_tail);
+    spawn_stdout_reader(
+        child,
+        stdout,
+        tx,
+        stderr_tail,
+        devices.to_vec(),
+        cancel,
+        finished,
+    );
 
     Ok(rx)
 }
 
-/// Kills the helper process shortly after `cancel` becomes `true`, or exits
-/// quietly once the child has already terminated on its own.
-fn spawn_cancel_watcher(child: Arc<Mutex<std::process::Child>>, cancel: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                if let Ok(mut guard) = child.lock() {
-                    let _ = guard.kill();
+/// Holds the helper's stdin open and writes the cancel line once `cancel` is
+/// set. Dropping the handle (when the helper is done) closes the pipe.
+fn spawn_cancel_forwarder(
+    mut stdin: std::process::ChildStdin,
+    cancel: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("flashkraft-helper-cancel".into())
+        .spawn(move || {
+            while !finished.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = writeln!(stdin, "{CANCEL_LINE}");
+                    let _ = stdin.flush();
+                    return;
                 }
-                return;
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            match child.lock().ok().and_then(|mut g| g.try_wait().ok()) {
-                Some(Some(_)) => return, // already exited
-                _ => std::thread::sleep(std::time::Duration::from_millis(150)),
-            }
-        }
-    });
+        });
 }
 
 /// Drains the helper's stderr into a shared buffer so the pipe never fills
-/// up and blocks the child; the buffer is surfaced only if the pipeline
-/// fails without emitting a structured `FlashUpdate::Failed`.
+/// up and blocks the child; the buffer is surfaced only if the helper ends
+/// without a verdict.
 fn spawn_stderr_drain(stderr: std::process::ChildStderr) -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     let buf_writer = buf.clone();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Ok(mut b) = buf_writer.lock() {
-                b.push_str(&line);
-                b.push('\n');
+    let _ = std::thread::Builder::new()
+        .name("flashkraft-helper-stderr".into())
+        .spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut b) = buf_writer.lock() {
+                    b.push_str(&line);
+                    b.push('\n');
+                }
             }
-        }
-    });
+        });
     buf
 }
 
-/// Reads one `WireUpdate` JSON object per line from the helper's stdout and
-/// forwards each as a [`FlashUpdate`]. If the child exits without ever
-/// reporting `Completed`/`Failed`, synthesizes a `Failed` update from its
-/// exit status and any captured stderr.
+/// Why a helper ended without reporting a result.
+///
+/// `pkexec` exits with 126 when the password dialog is dismissed and 127
+/// when the user is not authorized.
+fn describe_silent_exit(code: Option<i32>, cancelled: bool, stderr: &str) -> String {
+    let detail = stderr.trim();
+    match code {
+        Some(126) => "Authentication was cancelled; nothing was written.".to_string(),
+        Some(127) if detail.is_empty() => {
+            "Not authorized to run the privileged helper; nothing was written.".to_string()
+        }
+        _ if cancelled => flashkraft_core::flash_worker::CANCELLED_MSG.to_string(),
+        Some(0) => "Privileged helper exited without reporting a result".to_string(),
+        _ if detail.is_empty() => {
+            "Privileged helper process was terminated or failed to start".to_string()
+        }
+        _ => format!("Privileged helper failed: {detail}"),
+    }
+}
+
+/// Reads one [`MultiUpdate`] JSON object per line from the helper's stdout
+/// and forwards it. If the helper ends without a `Finished`, one is
+/// synthesized from its exit status and stderr.
 fn spawn_stdout_reader(
-    child: Arc<Mutex<std::process::Child>>,
+    mut child: std::process::Child,
     stdout: std::process::ChildStdout,
-    tx: mpsc::Sender<FlashUpdate>,
+    tx: mpsc::Sender<MultiUpdate>,
     stderr_tail: Arc<Mutex<String>>,
+    devices: Vec<PathBuf>,
+    cancel: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 ) {
-    std::thread::spawn(move || {
-        let mut saw_terminal = false;
-
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(wire) = serde_json::from_str::<WireUpdate>(&line) else {
-                continue;
-            };
-            let update = FlashUpdate::from(wire);
-            saw_terminal = matches!(update, FlashUpdate::Completed | FlashUpdate::Failed(_));
-            if tx.send(update).is_err() {
-                return;
-            }
-        }
-
-        if saw_terminal {
-            return;
-        }
-
-        let status = child.lock().ok().and_then(|mut g| g.wait().ok());
-        let failed = match status {
-            Some(status) if status.success() => {
-                FlashUpdate::Failed("Privileged helper exited without reporting a result".into())
-            }
-            _ => {
-                let tail = stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
-                let detail = tail.trim();
-                if detail.is_empty() {
-                    FlashUpdate::Failed(
-                        "Privileged helper process was terminated or failed to start".into(),
-                    )
-                } else {
-                    FlashUpdate::Failed(format!("Privileged helper failed: {detail}"))
+    let _ = std::thread::Builder::new()
+        .name("flashkraft-helper-stdout".into())
+        .spawn(move || {
+            let mut saw_finished = false;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(update) = serde_json::from_str::<MultiUpdate>(&line) else {
+                    continue;
+                };
+                saw_finished = matches!(update, MultiUpdate::Finished(_));
+                if tx.send(update).is_err() || saw_finished {
+                    break;
                 }
             }
-        };
-        let _ = tx.send(failed);
-    });
+            finished.store(true, Ordering::SeqCst);
+
+            let code = child.wait().ok().and_then(|status| status.code());
+            if !saw_finished {
+                let stderr = stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
+                let reason = describe_silent_exit(code, cancel.load(Ordering::SeqCst), &stderr);
+                let _ = tx.send(MultiUpdate::Finished(MultiSummary::all_failed(
+                    &devices, &reason,
+                )));
+            }
+        });
 }
 
 fn which_exists(bin: &str) -> bool {
@@ -363,105 +396,319 @@ fn which_exists(bin: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flashkraft_core::{DriveInfo, FlashUpdate};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn usb(path: &str) -> DriveInfo {
+        DriveInfo::new("Stick".into(), path.into(), 8.0, path.into())
+    }
+
+    fn image(dir: &Path, name: &str, content: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    // ── command line ─────────────────────────────────────────────────────────
 
     #[test]
-    fn wire_update_progress_round_trips() {
-        let original = FlashUpdate::Progress {
-            progress: 0.42,
-            bytes_written: 1024,
-            speed_mb_s: 12.5,
-        };
-        let wire = WireUpdate::from(&original);
-        let json = serde_json::to_string(&wire).unwrap();
-        let parsed: WireUpdate = serde_json::from_str(&json).unwrap();
-        let round_tripped = FlashUpdate::from(parsed);
-
-        match (original, round_tripped) {
-            (
-                FlashUpdate::Progress {
-                    progress: p1,
-                    bytes_written: b1,
-                    speed_mb_s: s1,
-                },
-                FlashUpdate::Progress {
-                    progress: p2,
-                    bytes_written: b2,
-                    speed_mb_s: s2,
-                },
-            ) => {
-                assert_eq!(p1, p2);
-                assert_eq!(b1, b2);
-                assert_eq!(s1, s2);
-            }
-            _ => panic!("variant mismatch"),
-        }
+    fn a_normal_start_is_not_helper_mode() {
+        assert_eq!(parse_args(&args(&["flashkraft"])), None);
+        assert_eq!(parse_args(&args(&["flashkraft", "--demo"])), None);
+        assert_eq!(parse_args(&[]), None);
     }
 
     #[test]
-    fn wire_update_verify_progress_maps_phase_back_to_static_str() {
-        let original = FlashUpdate::VerifyProgress {
-            phase: "image",
-            overall: 0.25,
-            bytes_read: 10,
-            total_bytes: 40,
-            speed_mb_s: 3.0,
-        };
-        let wire = WireUpdate::from(&original);
-        let json = serde_json::to_string(&wire).unwrap();
-        let parsed: WireUpdate = serde_json::from_str(&json).unwrap();
-        let round_tripped = FlashUpdate::from(parsed);
-
-        match round_tripped {
-            FlashUpdate::VerifyProgress { phase, .. } => assert_eq!(phase, "image"),
-            _ => panic!("variant mismatch"),
-        }
+    fn helper_arguments_are_image_then_devices() {
+        let parsed = parse_args(&args(&[
+            "fk",
+            HELPER_FLAG,
+            "/a.img",
+            "/dev/sdb",
+            "/dev/sdc",
+        ]));
+        assert_eq!(
+            parsed,
+            Some(Ok(HelperRequest {
+                image: "/a.img".into(),
+                devices: args(&["/dev/sdb", "/dev/sdc"]),
+            }))
+        );
     }
 
     #[test]
-    fn wire_update_unknown_phase_defaults_to_device() {
-        let json = r#"{"t":"VerifyProgress","phase":"bogus","overall":0.5,"bytes_read":1,"total_bytes":2,"speed_mb_s":1.0}"#;
-        let parsed: WireUpdate = serde_json::from_str(json).unwrap();
-        let update = FlashUpdate::from(parsed);
-        match update {
-            FlashUpdate::VerifyProgress { phase, .. } => assert_eq!(phase, "device"),
-            _ => panic!("variant mismatch"),
-        }
-    }
-
-    #[test]
-    fn wire_update_completed_and_failed_round_trip() {
-        for original in [
-            FlashUpdate::Completed,
-            FlashUpdate::Failed("boom".to_string()),
-            FlashUpdate::Message("status text".to_string()),
+    fn helper_flag_without_image_and_device_is_a_usage_error() {
+        for bad in [
+            args(&["fk", HELPER_FLAG]),
+            args(&["fk", HELPER_FLAG, "/a.img"]),
         ] {
-            let wire = WireUpdate::from(&original);
-            let json = serde_json::to_string(&wire).unwrap();
-            let parsed: WireUpdate = serde_json::from_str(&json).unwrap();
-            let round_tripped = FlashUpdate::from(parsed);
-            assert_eq!(format!("{original:?}"), format!("{round_tripped:?}"));
+            assert!(matches!(parse_args(&bad), Some(Err(_))), "{bad:?}");
+        }
+    }
+
+    // ── what the helper refuses ──────────────────────────────────────────────
+
+    #[test]
+    fn only_detected_drives_are_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image(dir.path(), "a.img", &[0u8; 4096]);
+        let victim = image(dir.path(), "victim.bin", b"precious");
+        let drives = [usb("/dev/sdx")];
+        let request = |device: &str| HelperRequest {
+            image: img.clone(),
+            devices: vec![device.to_string()],
+        };
+
+        let (info, devices) = authorize(&request("/dev/sdx"), &drives).unwrap();
+        assert_eq!(info.path, img);
+        assert_eq!(devices, [PathBuf::from("/dev/sdx")]);
+
+        // A regular file, a system file, an undetected disk: all refused.
+        for target in [victim.to_str().unwrap(), "/etc/shadow", "/dev/sda"] {
+            let err = authorize(&request(target), &drives).unwrap_err();
+            assert!(err.contains("not a detected drive"), "{target}: {err}");
         }
     }
 
     #[test]
-    fn run_if_invoked_returns_none_without_the_helper_flag() {
-        // We can't easily override std::env::args() in a unit test, but we
-        // can verify the flag constant is what main.rs and spawn() agree on.
-        assert_eq!(HELPER_FLAG, "--flash-write-helper");
-    }
-
-    #[test]
-    fn which_exists_finds_a_binary_known_to_be_on_path() {
-        // `sh` should exist on essentially every Unix CI runner.
-        if cfg!(unix) {
-            assert!(which_exists("sh"));
+    fn system_read_only_and_small_drives_are_not_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image(dir.path(), "a.img", &[0u8; 4096]);
+        let request = HelperRequest {
+            image: img,
+            devices: vec!["/dev/sdx".into()],
+        };
+        let mut system = usb("/dev/sdx");
+        system.is_system = true;
+        let mut locked = usb("/dev/sdx");
+        locked.is_read_only = true;
+        let tiny = DriveInfo::new("T".into(), "/dev/sdx".into(), 0.000_001, "/dev/sdx".into());
+        for drive in [system, locked, tiny] {
+            assert!(authorize(&request, &[drive]).is_err());
         }
     }
 
     #[test]
-    fn which_exists_rejects_a_bogus_binary_name() {
-        assert!(!which_exists(
-            "definitely-not-a-real-binary-name-xyz-123-flashkraft-test"
-        ));
+    fn missing_and_packed_images_are_not_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let drives = [usb("/dev/sdx")];
+        let missing = HelperRequest {
+            image: dir.path().join("nope.img"),
+            devices: vec!["/dev/sdx".into()],
+        };
+        assert!(
+            authorize(&missing, &drives)
+                .unwrap_err()
+                .contains("not found")
+        );
+
+        let packed = HelperRequest {
+            image: image(dir.path(), "a.img.xz", &[0xfd, b'7', b'z', b'X', b'Z', 0]),
+            devices: vec!["/dev/sdx".into()],
+        };
+        assert!(authorize(&packed, &drives).unwrap_err().contains("xz"));
+    }
+
+    /// The hole this module once had: any user could run the helper flag on
+    /// a setuid binary and have it write an arbitrary path as root. Run by a
+    /// normal user, the helper must refuse and leave the target untouched.
+    #[cfg(unix)]
+    #[test]
+    fn run_by_a_normal_user_refuses_and_writes_nothing() {
+        if flashkraft_core::flash_helper::started_by_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let img = image(dir.path(), "a.img", &[7u8; 8192]);
+        let victim = image(dir.path(), "victim.bin", b"precious");
+        let request = HelperRequest {
+            image: img,
+            devices: vec![victim.display().to_string()],
+        };
+
+        let mut out = Vec::new();
+        let code = run(&request, std::io::empty(), &mut out);
+
+        assert_eq!(code, EXIT_REFUSED);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        let line = String::from_utf8(out).unwrap();
+        let update: MultiUpdate = serde_json::from_str(line.trim()).unwrap();
+        let MultiUpdate::Finished(summary) = update else {
+            panic!("expected Finished, got {update:?}");
+        };
+        assert!(summary.succeeded.is_empty());
+        assert!(summary.failed[0].1.contains("started by root"));
+    }
+
+    // ── control channel ──────────────────────────────────────────────────────
+
+    fn wait_for(flag: &AtomicBool) -> bool {
+        for _ in 0..200 {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_cancel_line_or_a_closed_pipe_cancels() {
+        for input in ["cancel\n", "noise\n  cancel  \n", ""] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            watch_control(
+                std::io::Cursor::new(input.as_bytes().to_vec()),
+                cancel.clone(),
+            );
+            assert!(wait_for(&cancel), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_silent_pipe_does_not_cancel() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        watch_control(BufReader::new(reader), cancel.clone());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    // ── wire format ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn every_update_survives_the_wire() {
+        let updates = [
+            FlashUpdate::Stage(flashkraft_core::FlashStage::Verifying),
+            FlashUpdate::Progress {
+                progress: 0.5,
+                bytes_written: 10,
+                speed_mb_s: 1.5,
+            },
+            FlashUpdate::VerifyProgress {
+                overall: 0.25,
+                bytes_read: 1,
+                total_bytes: 4,
+                speed_mb_s: 2.0,
+            },
+            FlashUpdate::Message("line\nwith \"quotes\"".into()),
+            FlashUpdate::Completed,
+            FlashUpdate::Failed("boom".into()),
+        ];
+        for update in updates {
+            let wire = MultiUpdate::Target {
+                index: 3,
+                device: "/dev/sdb".into(),
+                update,
+            };
+            let mut line = Vec::new();
+            emit(&mut line, &wire);
+            assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1, "one line");
+            let back: MultiUpdate = serde_json::from_slice(&line).unwrap();
+            assert_eq!(back, wire);
+        }
+    }
+
+    // ── parent side, against stand-in helpers ────────────────────────────────
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(script);
+        c
+    }
+
+    #[cfg(unix)]
+    fn collect(cmd: Command, cancel: Arc<AtomicBool>) -> Vec<MultiUpdate> {
+        let devices = [PathBuf::from("/dev/sdx"), PathBuf::from("/dev/sdy")];
+        spawn_command(cmd, &devices, cancel)
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn last_summary(updates: &[MultiUpdate]) -> &MultiSummary {
+        match updates.last() {
+            Some(MultiUpdate::Finished(s)) => s,
+            other => panic!("stream must end with Finished, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updates_are_forwarded_until_finished() {
+        let finished = serde_json::to_string(&MultiUpdate::Finished(MultiSummary {
+            succeeded: vec!["/dev/sdx".into()],
+            failed: vec![],
+        }))
+        .unwrap();
+        let target = serde_json::to_string(&MultiUpdate::Target {
+            index: 0,
+            device: "/dev/sdx".into(),
+            update: FlashUpdate::Completed,
+        })
+        .unwrap();
+        let script = format!("echo garbage; echo '{target}'; echo '{finished}'; echo trailing");
+        let updates = collect(shell(&script), Arc::new(AtomicBool::new(false)));
+        assert_eq!(updates.len(), 2, "garbage skipped, nothing after Finished");
+        assert!(last_summary(&updates).all_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dismissed_password_prompt_fails_every_drive() {
+        let updates = collect(shell("exit 126"), Arc::new(AtomicBool::new(false)));
+        let summary = last_summary(&updates);
+        assert_eq!(summary.failed.len(), 2);
+        assert!(summary.failed[0].1.contains("Authentication was cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_dies_reports_its_stderr() {
+        let updates = collect(
+            shell("echo 'disk on fire' >&2; exit 3"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(last_summary(&updates).failed[0].1.contains("disk on fire"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_reaches_the_helper_through_its_stdin() {
+        // Stands in for the helper: waits for the cancel line, then reports.
+        let finished = serde_json::to_string(&MultiUpdate::Finished(MultiSummary::all_failed(
+            &[PathBuf::from("/dev/sdx")],
+            "stopped on request",
+        )))
+        .unwrap();
+        let script = format!("read line; [ \"$line\" = cancel ] && echo '{finished}'");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx =
+            spawn_command(shell(&script), &[PathBuf::from("/dev/sdx")], cancel.clone()).unwrap();
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "nothing before the cancel"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        let update = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let MultiUpdate::Finished(summary) = update else {
+            panic!("expected Finished");
+        };
+        assert_eq!(summary.failed[0].1, "stopped on request");
+    }
+
+    #[test]
+    fn silent_exits_are_explained() {
+        assert!(describe_silent_exit(Some(126), false, "").contains("Authentication"));
+        assert!(describe_silent_exit(Some(127), false, "").contains("Not authorized"));
+        assert!(describe_silent_exit(Some(1), true, "x").contains("cancelled"));
+        assert!(describe_silent_exit(Some(0), false, "").contains("without reporting"));
+        assert!(describe_silent_exit(None, false, "").contains("terminated"));
+        assert!(describe_silent_exit(Some(1), false, " oops \n").ends_with("oops"));
     }
 }

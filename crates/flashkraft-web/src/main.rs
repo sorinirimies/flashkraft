@@ -34,6 +34,11 @@ struct Args {
     list_themes: bool,
 }
 
+/// Whether this run may have to open a raw device (and so may ask for root).
+fn needs_root(can_flash: bool, demo: bool) -> bool {
+    can_flash && !demo
+}
+
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
     if args.list_themes {
@@ -45,13 +50,14 @@ fn main() -> std::io::Result<()> {
     if args.demo {
         flashkraft_core::commands::demo::enable();
     }
+    let can_flash = flashkraft_web::flash::flashing_allowed(&args.host, args.read_only);
     // Same privilege model as the TUI: drop root now, regain it only inside
-    // the flash pipeline. Before the runtime starts any threads.
-    flashkraft_core::flash_helper::initialize_privileges(true).map_err(std::io::Error::other)?;
-    flashkraft_web::flash::configure(flashkraft_web::flash::flashing_allowed(
-        &args.host,
-        args.read_only,
-    ));
+    // the flash pipeline. Before the runtime starts any threads. A server
+    // that will never write a device (read-only, demo, or reachable from the
+    // network) must not ask for a password at all.
+    flashkraft_core::flash_helper::initialize_privileges(needs_root(can_flash, args.demo))
+        .map_err(std::io::Error::other)?;
+    flashkraft_web::flash::configure(can_flash);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -60,4 +66,25 @@ fn main() -> std::io::Result<()> {
             port: args.port,
             open_browser: !args.no_open,
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_is_only_asked_for_when_a_device_may_be_written() {
+        assert!(needs_root(true, false));
+        assert!(!needs_root(true, true), "demo never opens a device");
+        assert!(!needs_root(false, false), "read-only or network-bound");
+        assert!(!needs_root(false, true));
+    }
+
+    #[test]
+    fn command_line_is_well_formed() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        let args = Args::parse_from(["flashkraft-web", "--read-only", "--port", "8123"]);
+        assert!(args.read_only && args.port == 8123 && !args.demo);
+    }
 }

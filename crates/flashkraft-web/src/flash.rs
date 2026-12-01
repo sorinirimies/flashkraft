@@ -12,8 +12,9 @@
 //! 4. the body is JSON (a "non-simple" request: browsers refuse to send it
 //!    cross-origin without a pre-flight we never grant);
 //! 5. every device is re-detected **on the server** and re-checked with the
-//!    same rules as the TUI/GUI (no system drives, no read-only media, must
-//!    fit) — the browser's idea of a drive is never trusted;
+//!    same function as the TUI/GUI (`validate_targets`: no system drives, no
+//!    read-only media, must fit, image not compressed) — the browser's idea
+//!    of a drive is never trusted;
 //! 6. the caller confirmed the exact number of drives being erased;
 //! 7. no other flash is running.
 
@@ -27,7 +28,7 @@ use std::{
 
 use flashkraft_core::{
     FlashHistoryEntry,
-    domain::{DriveInfo, ImageInfo, is_drive_valid},
+    domain::{DriveInfo, ImageInfo, validate_targets},
     multi_flash::{DEFAULT_MAX_PARALLEL, MultiState, MultiUpdate, TargetStatus, spawn_multi_flash},
 };
 use serde::{Deserialize, Serialize};
@@ -213,22 +214,11 @@ pub fn validate(
     }
     let image = image.map_err(|e| Reject::new(400, e))?;
 
-    let mut targets = Vec::with_capacity(devices.len());
-    for dev in devices {
-        let Some(d) = drives.iter().find(|d| &d.device_path == dev) else {
-            return Err(Reject::new(
-                400,
-                format!("{dev} is not a detected drive (was it unplugged?)"),
-            ));
-        };
-        if d.is_system || d.is_read_only || d.disabled || !is_drive_valid(d, Some(&image)) {
-            return Err(Reject::new(
-                400,
-                format!("{} ({dev}) cannot be flashed with this image", d.name),
-            ));
-        }
-        targets.push(d.clone());
-    }
+    // The same last check as the TUI, the GUI and the privileged helper:
+    // detected, not a system drive, writable, large enough — and an image
+    // that can be written as it is.
+    let wanted: Vec<String> = devices.into_iter().cloned().collect();
+    let targets = validate_targets(&image, &wanted, drives).map_err(|e| Reject::new(400, e))?;
     Ok((image, targets))
 }
 
@@ -366,11 +356,27 @@ impl Manager {
         drop(guard);
 
         let (image_path, size_mb) = (image.path.display().to_string(), image.size_mb);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("flashkraft-web-flash".into())
-            .spawn(move || drain(manager(), rx, &image_path, size_mb))
-            .map_err(|e| Reject::new(500, format!("could not start the flash thread: {e}")))?;
+            .spawn(move || drain(manager(), rx, &image_path, size_mb));
+        if let Err(e) = spawned {
+            // Nobody will read the updates: stop the writers and close the
+            // job, or it would stay "running" and block every later flash.
+            let reason = format!("could not start the flash thread: {e}");
+            self.abort(&paths, &reason);
+            return Err(Reject::new(500, reason));
+        }
         Ok(())
+    }
+
+    /// Stop the job and mark every drive of it as failed with `reason`.
+    fn abort(&self, devices: &[PathBuf], reason: &str) {
+        if let Some(job) = self.lock().as_mut() {
+            job.cancel.store(true, Ordering::SeqCst);
+            job.state.apply(&MultiUpdate::Finished(
+                flashkraft_core::MultiSummary::all_failed(devices, reason),
+            ));
+        }
     }
 
     /// Ask the running job to stop. Returns whether there was one.
@@ -413,12 +419,23 @@ fn drain(m: &Manager, rx: std::sync::mpsc::Receiver<MultiUpdate>, image_path: &s
         }
         m.apply(&update);
     }
-    // Channel closed without a verdict (should not happen): close the job.
+    // Channel closed without a verdict (should not happen): close the job,
+    // failing whatever has no verdict of its own — never "all fine".
     let mut guard = m.lock();
     if let Some(j) = guard.as_mut()
         && j.state.summary.is_none()
     {
-        j.state.summary = Some(flashkraft_core::multi_flash::MultiSummary::default());
+        let unfinished: Vec<PathBuf> = j
+            .state
+            .targets
+            .iter()
+            .filter(|t| !t.is_finished())
+            .map(|t| PathBuf::from(&t.device))
+            .collect();
+        j.state.summary = Some(flashkraft_core::MultiSummary::all_failed(
+            &unfinished,
+            flashkraft_core::flash_worker::TERMINATED_MSG,
+        ));
     }
 }
 

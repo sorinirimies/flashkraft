@@ -44,15 +44,10 @@ pub use core::{FlashKraft, Message};
 
 /// Entry point for the Iced desktop GUI.
 ///
-/// The binary must be installed **setuid-root** for the flash pipeline to be
-/// able to open block devices:
-///
-/// ```text
-/// sudo chown root:root /usr/bin/flashkraft
-/// sudo chmod u+s       /usr/bin/flashkraft
-/// ```
-///
-/// The real UID is captured in `main.rs` before this function is called.
+/// The window always runs as the user. A flash opens the block devices
+/// either in this process (setuid-root install, after the privilege drop in
+/// `main`) or in a headless child started through `pkexec` — see
+/// [`privileged_helper`].
 pub fn run_gui() -> iced::Result {
     use iced::{Settings, Task};
 

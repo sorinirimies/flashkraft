@@ -119,4 +119,52 @@ fn guarded_endpoints() {
     let (st, body) = http(port, "GET", "/api/flash", &[], "");
     assert_eq!(st, 200);
     assert!(body.contains("\"running\":false"));
+
+    // ── the page and the read-only API ──────────────────────────────────────
+    let (st, page) = http(port, "GET", "/", &[], "");
+    assert_eq!(st, 200);
+    assert!(
+        page.contains(&format!("content=\"{token}\"")),
+        "token in the page"
+    );
+    assert!(page.contains("FlashKraft"));
+
+    // a theme by name, and an image to check the drives against
+    let image = dir.path().join("a.iso");
+    let with_image = format!("/?theme=Nord&image={}", image.display());
+    let (st, page) = http(port, "GET", &with_image, &[], "");
+    assert_eq!(st, 200);
+    assert!(page.contains("a.iso"), "the chosen image is shown");
+
+    // a compressed image is called out on the page, not offered for flashing
+    let packed = dir.path().join("os.img.xz");
+    std::fs::write(&packed, [0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2]).unwrap();
+    let (st, body) = http(
+        port,
+        "GET",
+        &format!("/api/drives?image={}", packed.display()),
+        &[],
+        "",
+    );
+    assert_eq!(st, 200);
+    assert!(body.contains("xz file"), "{body}");
+    assert!(body.contains("\"image\":null"), "{body}");
+
+    for (target, needle) in [
+        ("/api/health", "ok"),
+        ("/api/themes", "Nord"),
+        ("/api/history", "["),
+        ("/api/drives", "\"drives\""),
+        ("/style.css", "--"),
+        ("/flash.js", "flashkraft-token"),
+        ("/icon.svg", "<svg"),
+    ] {
+        let (st, body) = http(port, "GET", target, &[], "");
+        assert_eq!(st, 200, "{target}");
+        assert!(
+            body.contains(needle),
+            "{target}: {needle} not in the answer"
+        );
+    }
+    assert_eq!(http(port, "GET", "/no/such/page", &[], "").0, 404);
 }

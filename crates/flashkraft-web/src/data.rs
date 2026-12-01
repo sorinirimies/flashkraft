@@ -104,16 +104,7 @@ pub struct Snapshot {
     pub updated_at: String,
 }
 
-/// `"just now"`, `"5 min ago"`, `"3 h ago"`, `"2 d ago"`.
-pub fn ago(now: u64, then: u64) -> String {
-    let d = now.saturating_sub(then);
-    match d {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", d / 60),
-        3600..=86_399 => format!("{} h ago", d / 3600),
-        _ => format!("{} d ago", d / 86_400),
-    }
-}
+pub use flashkraft_core::domain::flash_history::ago;
 
 /// Percentage `part / whole`, clamped to 0–100.
 pub fn pct(part: u64, whole: u64) -> u8 {
@@ -126,7 +117,8 @@ pub fn pct(part: u64, whole: u64) -> u8 {
 }
 
 /// Resolve a user-typed image path: `~/` is expanded, only a non-empty regular
-/// file counts. Only metadata is read — never the file's contents.
+/// file that can be written as it is counts. Besides the metadata only the
+/// file's first 32 KiB are read, to recognise compressed files.
 pub fn inspect_image(raw: &str) -> Result<ImageInfo, String> {
     let raw = raw.trim();
     let path = match raw.strip_prefix("~/") {
@@ -144,7 +136,11 @@ pub fn inspect_image(raw: &str) -> Result<ImageInfo, String> {
     if meta.len() == 0 {
         return Err(format!("{} is empty", path.display()));
     }
-    Ok(ImageInfo::from_path(path))
+    let image = ImageInfo::from_path(path);
+    match image.format().error() {
+        Some(error) => Err(error),
+        None => Ok(image),
+    }
 }
 
 fn dirs_home() -> Option<PathBuf> {
@@ -229,12 +225,7 @@ pub fn build_snapshot(
         history: history
             .into_iter()
             .map(|h| HistoryRow {
-                image_name: h
-                    .image_path
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&h.image_path)
-                    .to_string(),
+                image_name: h.image_name().to_string(),
                 size_label: fmt_bytes((h.size_mb * 1_048_576.0) as u64),
                 ago: ago(now, h.completed_at_unix),
                 completed_at_unix: h.completed_at_unix,

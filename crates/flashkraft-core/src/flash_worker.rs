@@ -9,13 +9,11 @@
 //!   returned early the UI could wait forever. [`spawn_flash_worker`] always
 //!   delivers *exactly one* of [`FlashUpdate::Completed`] / [`FlashUpdate::Failed`]
 //!   as the last item, then closes the channel.
-//! * **Polling.** The TUI woke every 100 ms to `try_recv`; the worker blocks
-//!   on `recv`, so progress is forwarded the instant it is produced and an
-//!   idle flash costs no CPU.
-//! * **Cancel without waiting.** The TUI used to report "cancelled" while the
-//!   pipeline thread was still writing to the device. The worker only reports
-//!   the end once the pipeline thread has actually stopped (the pipeline
-//!   checks the cancel flag every block).
+//! * **Polling.** The worker blocks on `recv`, so progress is forwarded the
+//!   instant it is produced and an idle flash costs no CPU.
+//! * **Cancel without waiting.** The worker only reports the end once the
+//!   pipeline thread has actually stopped (the pipeline checks the cancel
+//!   flag every block), so "cancelled" means the device is no longer written.
 //!
 //! ```text
 //!   caller thread        worker thread                 pipeline thread
@@ -32,7 +30,7 @@ use std::sync::{
     mpsc,
 };
 
-use crate::flash_helper::{FlashEvent, FlashUpdate, run_pipeline};
+use crate::flash_helper::{FlashEvent, FlashStage, FlashUpdate, run_pipeline};
 
 /// Message reported when the user cancelled the flash.
 pub const CANCELLED_MSG: &str = "Flash operation cancelled by user";
@@ -205,7 +203,7 @@ pub fn simulate_flash(
     let send = |u: FlashUpdate| tx.send(u).is_ok();
     let cancelled = || cancel.load(Ordering::SeqCst);
 
-    if !send(FlashUpdate::Message("Unmounting".into())) {
+    if !send(FlashUpdate::Stage(FlashStage::Unmounting)) {
         return;
     }
     for i in 0..=steps_total {
@@ -214,7 +212,7 @@ pub fn simulate_flash(
             return;
         }
         let f = i as f32 / steps_total as f32;
-        if i == 0 && !send(FlashUpdate::Message("Writing".into())) {
+        if i == 0 && !send(FlashUpdate::Stage(FlashStage::Writing)) {
             return;
         }
         if !send(FlashUpdate::Progress {
@@ -226,7 +224,7 @@ pub fn simulate_flash(
         }
         std::thread::sleep(Duration::from_millis(step_ms));
     }
-    let _ = send(FlashUpdate::Message("Verifying".into()));
+    let _ = send(FlashUpdate::Stage(FlashStage::Verifying));
     for i in 0..=steps_total / 2 {
         if cancelled() {
             let _ = tx.send(FlashUpdate::Failed(CANCELLED_MSG.into()));
@@ -234,7 +232,6 @@ pub fn simulate_flash(
         }
         let f = i as f32 / (steps_total / 2).max(1) as f32;
         if !send(FlashUpdate::VerifyProgress {
-            phase: if f < 0.5 { "image" } else { "device" },
             overall: f,
             bytes_read: (size as f64 * f as f64) as u64,
             total_bytes: size,

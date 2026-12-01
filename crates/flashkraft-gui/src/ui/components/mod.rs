@@ -5,6 +5,7 @@
 
 pub mod about;
 pub mod animated_progress;
+pub mod confirm_dialog;
 pub mod drives_panel;
 pub mod header;
 pub mod progress_line;
