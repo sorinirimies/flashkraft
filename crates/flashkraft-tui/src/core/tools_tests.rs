@@ -320,9 +320,10 @@ async fn a_tool_that_ends_without_a_word_has_failed() {
 #[test]
 fn the_default_backup_file_is_named_after_the_device() {
     let drive = usb("Ultra", "/dev/sdb", 32.0);
+    // Compared as paths: the separator is the platform's.
     assert_eq!(
-        default_backup_path(&drive, Some("/home/me".into())),
-        "/home/me/flashkraft-sdb.img.zst"
+        PathBuf::from(default_backup_path(&drive, Some("/home/me".into()))),
+        PathBuf::from("/home/me").join("flashkraft-sdb.img.zst")
     );
     assert_eq!(default_backup_path(&drive, None), "flashkraft-sdb.img.zst");
     let windows = usb("Stick", r"\\.\PhysicalDrive2", 8.0);

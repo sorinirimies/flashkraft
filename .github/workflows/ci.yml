@@ -55,7 +55,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo test --workspace
-        run: cargo test --workspace --all-features
+        # Every crate is tested, also after one fails: a platform-only
+        # failure in one crate must not hide the others.
+        run: cargo test --workspace --all-features --no-fail-fast
 
   # The Linux release binaries are static musl ones (any distro); skipped when
   # scripts/project.nu sets LINUX to "gnu".

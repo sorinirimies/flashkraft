@@ -869,13 +869,18 @@ mod tests {
         system.is_system = true;
         assert!(authorize_tool(&format_request("/dev/sdx"), &[system]).is_err());
 
-        let backup = |dest: &str| ToolRequest::Backup {
+        let backup = |dest: &Path| ToolRequest::Backup {
             device: "/dev/sdx".into(),
             dest: dest.into(),
             overwrite: false,
         };
-        assert_eq!(authorize_tool(&backup("/home/me/a.img"), &drives), Ok(()));
-        let err = authorize_tool(&backup("a.img"), &drives).unwrap_err();
+        // A full path, whatever that looks like on this platform.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            authorize_tool(&backup(&dir.path().join("a.img")), &drives),
+            Ok(())
+        );
+        let err = authorize_tool(&backup(Path::new("a.img")), &drives).unwrap_err();
         assert!(err.contains("full path"), "{err}");
     }
 

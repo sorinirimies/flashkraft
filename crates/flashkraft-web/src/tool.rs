@@ -244,13 +244,15 @@ mod tests {
     #[test]
     fn a_backup_needs_a_full_path_and_no_confirmation() {
         let drives = drives();
-        let backup = |dest: &str| ToolRequest::Backup {
+        let backup = |dest: &std::path::Path| ToolRequest::Backup {
             device: "/dev/sdb".into(),
             dest: dest.into(),
             overwrite: false,
         };
-        assert!(validate(&body(backup("/home/me/a.img"), None), &drives).is_ok());
-        let err = validate(&body(backup("a.img"), None), &drives).unwrap_err();
+        // A full path, whatever that looks like on this platform.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate(&body(backup(&dir.path().join("a.img")), None), &drives).is_ok());
+        let err = validate(&body(backup("a.img".as_ref()), None), &drives).unwrap_err();
         assert!(err.message.contains("full path"));
     }
 

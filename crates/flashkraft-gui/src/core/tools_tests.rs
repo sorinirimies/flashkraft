@@ -169,9 +169,13 @@ fn drives_are_listed_with_size_and_device() {
         shown.contains("Ultra") && shown.contains("/dev/sdb") && shown.contains("32"),
         "{shown}"
     );
+    // Compared as paths: the separator is the platform's.
     assert_eq!(
-        default_backup_path(&usb("Ultra", "/dev/sdb", 32.0), Some("/home/me".into())),
-        "/home/me/flashkraft-sdb.img.zst"
+        PathBuf::from(default_backup_path(
+            &usb("Ultra", "/dev/sdb", 32.0),
+            Some("/home/me".into())
+        )),
+        PathBuf::from("/home/me").join("flashkraft-sdb.img.zst")
     );
 }
 

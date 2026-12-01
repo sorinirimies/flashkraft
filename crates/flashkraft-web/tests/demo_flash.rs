@@ -370,7 +370,10 @@ fn an_image_is_downloaded_from_a_url_and_then_flashed() {
     let path = done["path"]
         .as_str()
         .expect("a finished download has a path");
-    assert!(path.ends_with("downloads/os.img"), "{path}");
+    assert!(
+        std::path::Path::new(path).ends_with(std::path::Path::new("downloads").join("os.img")),
+        "{path}"
+    );
     assert!(std::fs::read(path).expect("the downloaded file") == image);
 
     // The downloaded file is an image like any other.
