@@ -369,7 +369,7 @@ fn flash_pipeline(
     // ── Step 1: Unmount ──────────────────────────────────────────────────────
     send(tx, FlashEvent::Stage(FlashStage::Unmounting));
     // Held to the end: on Windows it keeps the volumes locked while we write.
-    let _unmounted = unmount_device(device_path, tx);
+    let unmounted = unmount_device(device_path, tx);
 
     // Open the target exactly once after unmounting. The retained handle is
     // capacity-checked and used through write, sync, partition refresh, and
@@ -423,6 +423,12 @@ fn flash_pipeline(
     verify_extents(&mut target, &image_hash, device_path, &written, tx, &cancel)?;
 
     // ── Done ─────────────────────────────────────────────────────────────────
+    // Let go of the drive *before* saying so: "done" must mean that the next
+    // reader — a program, the user's file manager — can open it. (On Windows
+    // an exclusive open and the volume locks would otherwise still be held
+    // when the front-end reports success.)
+    drop(target);
+    unmounted.release();
     send(tx, FlashEvent::Done);
     Ok(())
 }
@@ -894,6 +900,12 @@ fn macos_disk_capacity(file: &std::fs::File, device_path: &str) -> Result<u64, S
 struct Unmounted {
     #[cfg(target_os = "windows")]
     _volumes: Vec<windows::VolumeLock>,
+}
+
+impl Unmounted {
+    /// Give back what unmounting kept (the Windows volume locks); nothing
+    /// elsewhere. A method, so the intent reads the same on every platform.
+    fn release(self) {}
 }
 
 #[cfg(target_os = "linux")]

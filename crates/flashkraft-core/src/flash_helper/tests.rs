@@ -1955,3 +1955,54 @@ fn a_mapped_write_can_be_cancelled() {
     );
     assert!(error.unwrap_err().contains("cancelled"));
 }
+
+/// "Done" means the drive can be opened by the next reader: the pipeline
+/// lets go of it *before* it says so. (With the old order a front-end could
+/// act on "done" while the exclusive handle was still open — a sharing
+/// violation on Windows.)
+///
+/// Be aware of what this test can and cannot show: on Linux the gap between
+/// "announced" and "closed" is a few microseconds and a plain file takes a
+/// second open anyway, so there it is only a guard; on Windows, where the
+/// open is exclusive, it fails reliably with the old order.
+#[test]
+fn the_drive_is_free_when_done_is_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img, dev) = (dir.path().join("a.img"), dir.path().join("dev.bin"));
+    std::fs::write(&img, pattern(300_000)).unwrap();
+    std::fs::File::create(&dev).unwrap();
+    let (tx, rx) = make_channel();
+    let (img_s, dev_s) = (img.display().to_string(), dev.display().to_string());
+    let pipeline = std::thread::spawn(move || {
+        run_pipeline(&img_s, &dev_s, tx, Arc::new(AtomicBool::new(false)));
+    });
+
+    // The moment `Done` arrives — the pipeline thread may still be running —
+    // the drive must be closed. Windows refuses an open of a drive that is
+    // held (the exclusive open); Linux lets a second open through, so there
+    // the open descriptors of this process are looked at instead.
+    let still_open = |dev: &std::path::Path| -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let target = std::fs::canonicalize(dev).unwrap();
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l == target))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            open_target_once(dev.to_str().unwrap()).is_err()
+        }
+    };
+    for event in rx {
+        if matches!(event, FlashEvent::Done) {
+            assert!(
+                !still_open(&dev),
+                "the drive was still open when Done was announced"
+            );
+            break;
+        }
+    }
+    pipeline.join().unwrap();
+}
