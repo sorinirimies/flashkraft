@@ -186,3 +186,69 @@ fn backups_are_read_by_the_usual_tools() {
         }
     }
 }
+
+/// A drive formatted by FlashKraft is one the system's own tools accept:
+/// the partition table lists one FAT partition, and the file system on it
+/// passes `fsck`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_formatted_drive_passes_the_systems_own_checks() {
+    use flashkraft_core::flash_helper::tools::format_drive;
+    for (megabytes, file_system, kind) in [(64u64, "FAT16", "e"), (1024, "FAT32", "c")] {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = dir.path().join("drive.img");
+        // Sparse: only what the formatter writes takes space.
+        std::fs::File::create(&drive)
+            .and_then(|f| f.set_len(megabytes * 1024 * 1024))
+            .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let report = format_drive(
+            drive.to_str().unwrap(),
+            "flashkraft",
+            &tx,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.file_system, file_system);
+
+        if installed("sfdisk") {
+            let out = Command::new("sfdisk")
+                .args(["--dump", drive.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let table = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "sfdisk rejects the partition table");
+            assert!(table.contains("label: dos"), "{table}");
+            assert!(table.contains("start=        2048"), "{table}");
+            assert!(table.contains(&format!("type={kind}")), "{table}");
+            assert_eq!(table.matches("start=").count(), 1, "one partition: {table}");
+        }
+
+        // The partition on its own, as the kernel would present it.
+        let bytes = std::fs::read(&drive).unwrap();
+        let partition = dir.path().join("partition.img");
+        let end = 1024 * 1024 + report.partition_bytes as usize;
+        std::fs::write(&partition, &bytes[1024 * 1024..end]).unwrap();
+        if installed("fsck.vfat") {
+            let out = Command::new("fsck.vfat")
+                .args(["-n", partition.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "fsck finds fault with the {file_system} file system: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if installed("blkid") {
+            let out = Command::new("blkid")
+                .args(["-o", "export", partition.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let info = String::from_utf8_lossy(&out.stdout);
+            assert!(info.contains("TYPE=vfat"), "{info}");
+            assert!(info.contains("LABEL=FLASHKRAFT"), "{info}");
+        }
+    }
+}

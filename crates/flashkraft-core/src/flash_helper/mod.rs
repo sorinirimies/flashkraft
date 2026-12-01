@@ -54,6 +54,7 @@ use crate::domain::ImageFormat;
 use crate::image_source::ImageSource;
 
 mod privilege;
+pub mod tools;
 #[cfg(target_os = "linux")]
 use privilege::which_exists;
 #[cfg(unix)]

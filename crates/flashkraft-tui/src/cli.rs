@@ -6,6 +6,8 @@
 //! flashkraft-tui flash <image|url> <drive>...
 //! flashkraft-tui clone <drive> <drive>...
 //! flashkraft-tui backup <drive> <file>
+//! flashkraft-tui format <drive>           an ordinary FAT stick again
+//! flashkraft-tui check <drive>            does it hold what it claims?
 //! ```
 //!
 //! The commands run the same code as the interface: the same drive
@@ -61,6 +63,32 @@ pub enum Command {
     Clone(CloneArgs),
     /// Save a drive as an image file (.img, .img.gz, .img.zst, .img.xz)
     Backup(BackupArgs),
+    /// Erase a drive and give it one FAT partition: an ordinary stick again
+    Format(FormatArgs),
+    /// Test whether a drive holds what it claims (finds fake flash drives); erases it
+    Check(CheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FormatArgs {
+    /// The drive to erase and format
+    pub drive: String,
+    /// Volume label (up to 11 letters, digits, space, _ or -)
+    #[arg(long, default_value = "FLASHKRAFT")]
+    pub label: String,
+    #[command(flatten)]
+    pub common: Common,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// The drive to test
+    pub drive: String,
+    /// Write and read back every byte instead of samples (slow, certain)
+    #[arg(long)]
+    pub full: bool,
+    #[command(flatten)]
+    pub common: Common,
 }
 
 #[derive(Debug, Args)]
@@ -185,6 +213,8 @@ pub fn run(command: &Command, mut io: Io<'_>) -> i32 {
         Command::Flash(args) => flash(args, &mut io),
         Command::Clone(args) => clone(args, &mut io),
         Command::Backup(args) => backup(args, &mut io),
+        Command::Format(args) => format(args, &mut io),
+        Command::Check(args) => check(args, &mut io),
     }
 }
 
@@ -524,6 +554,169 @@ fn backup(args: &BackupArgs, io: &mut Io<'_>) -> i32 {
     cancel.store(true, Ordering::SeqCst);
     io.say("flashkraft: the backup ended unexpectedly");
     EXIT_FAILED
+}
+
+// ── format, check ────────────────────────────────────────────────────────────
+
+/// The detected drive `device`, if it may be erased; else the refusal.
+fn erasable(device: &str, what: &str) -> Result<DriveInfo, String> {
+    if demo::is_demo() {
+        return Err(format!("{what} is not available in demo mode"));
+    }
+    let drives = load_drives_sync();
+    let drive = detected(&drives, device)?;
+    flashkraft_core::domain::validate_flash_target(drive, None)
+        .map_err(|reason| format!("{} ({device}): {reason}", drive.name))?;
+    Ok(drive.clone())
+}
+
+/// Run a drive tool on a thread of its own, showing its stages, warnings
+/// and progress; returns what the tool returned.
+fn run_tool<T: Send + 'static>(
+    json: bool,
+    io: &mut Io<'_>,
+    tool: impl FnOnce(&std::sync::mpsc::Sender<flashkraft_core::FlashEvent>) -> Result<T, String>
+    + Send
+    + 'static,
+) -> Result<T, String> {
+    use flashkraft_core::FlashEvent;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("flashkraft-tool".into())
+        .spawn(move || tool(&tx))
+        .map_err(|e| format!("cannot start a thread: {e}"))?;
+    let mut last_percent = None;
+    for event in rx {
+        if json {
+            continue;
+        }
+        match event {
+            FlashEvent::Stage(stage) => io.say(&stage.to_string()),
+            FlashEvent::Log(message) => io.say(&message),
+            FlashEvent::VerifyProgress {
+                bytes_read,
+                total_bytes,
+                ..
+            } => {
+                let percent =
+                    (bytes_read.saturating_mul(100) / total_bytes.max(1)) as u32 / 10 * 10;
+                if Some(percent) != last_percent {
+                    last_percent = Some(percent);
+                    io.say(&format!("{percent}%"));
+                }
+            }
+            _ => {}
+        }
+    }
+    worker
+        .join()
+        .unwrap_or_else(|_| Err("the operation stopped unexpectedly".to_string()))
+}
+
+fn format(args: &FormatArgs, io: &mut Io<'_>) -> i32 {
+    let drive = match erasable(&args.drive, "format") {
+        Ok(drive) => drive,
+        Err(refusal) => return io.refuse(&refusal),
+    };
+    if let Err(refusal) = confirm(std::slice::from_ref(&drive), args.common.yes, io) {
+        return io.refuse(&refusal);
+    }
+    let (device, label) = (drive.device_path.clone(), args.label.clone());
+    let result = run_tool(args.common.json, io, move |tx| {
+        flashkraft_core::flash_helper::tools::format_drive(
+            &device,
+            &label,
+            tx,
+            &AtomicBool::new(false),
+        )
+    });
+    match result {
+        Ok(report) => {
+            if args.common.json {
+                io.json(&report);
+            } else {
+                io.say(&format!(
+                    "{}: {} \"{}\", {}",
+                    drive.device_path,
+                    report.file_system,
+                    report.label,
+                    flashkraft_core::fmt_bytes(report.partition_bytes)
+                ));
+            }
+            EXIT_OK
+        }
+        Err(error) => {
+            io.say(&format!("flashkraft: {error}"));
+            EXIT_FAILED
+        }
+    }
+}
+
+fn check(args: &CheckArgs, io: &mut Io<'_>) -> i32 {
+    let drive = match erasable(&args.drive, "check") {
+        Ok(drive) => drive,
+        Err(refusal) => return io.refuse(&refusal),
+    };
+    if let Err(refusal) = confirm(std::slice::from_ref(&drive), args.common.yes, io) {
+        return io.refuse(&refusal);
+    }
+    let (device, full) = (drive.device_path.clone(), args.full);
+    let result = run_tool(args.common.json, io, move |tx| {
+        flashkraft_core::flash_helper::tools::check_capacity(
+            &device,
+            full,
+            tx,
+            &AtomicBool::new(false),
+        )
+    });
+    match result {
+        Ok(report) => {
+            if args.common.json {
+                io.json(&report);
+            } else {
+                io.say(&capacity_verdict(&drive.device_path, &report));
+            }
+            // A fake drive is a failed check: scripts can rely on the status.
+            if report.genuine() {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        }
+        Err(error) => {
+            io.say(&format!("flashkraft: {error}"));
+            EXIT_FAILED
+        }
+    }
+}
+
+/// What a capacity check found, in a sentence.
+pub fn capacity_verdict(
+    device: &str,
+    report: &flashkraft_core::flash_helper::tools::CapacityReport,
+) -> String {
+    let size = flashkraft_core::fmt_bytes;
+    if report.genuine() {
+        let how = if report.full {
+            "every byte"
+        } else {
+            "samples across the drive"
+        };
+        format!(
+            "{device}: genuine — {how} came back as written ({}). \
+             The drive is now blank: format or flash it.",
+            size(report.claimed_bytes)
+        )
+    } else {
+        format!(
+            "{device}: NOT what it claims — it reports {}, but only about {} hold data \
+             ({} of {} places tested came back wrong). Do not trust it with files.",
+            size(report.claimed_bytes),
+            size(report.usable_bytes),
+            report.bad_probes,
+            report.probes
+        )
+    }
 }
 
 #[cfg(test)]

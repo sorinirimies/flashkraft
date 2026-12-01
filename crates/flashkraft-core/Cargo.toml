@@ -38,6 +38,7 @@ lzma-rust2    = { workspace = true }
 ruzstd        = { workspace = true }
 bzip2         = { workspace = true }
 zip           = { workspace = true }
+fatfs         = { workspace = true }
 reqwest       = { workspace = true, optional = true }
 
 # ── Windows-only system APIs ──────────────────────────────────────────────────

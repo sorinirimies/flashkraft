@@ -271,3 +271,94 @@ fn detected_finds_a_drive_by_its_exact_path() {
             .contains("not a detected drive")
     );
 }
+
+// ── format, check ────────────────────────────────────────────────────────────
+
+#[test]
+fn format_and_check_parse() {
+    let Some(Command::Format(args)) = parse(&["format", "/dev/sdb"]).unwrap().command else {
+        panic!("expected format");
+    };
+    assert_eq!(args.label, "FLASHKRAFT");
+    assert!(!args.common.yes);
+    let Some(Command::Format(args)) = parse(&["format", "/dev/sdb", "--label", "DATA", "-y"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected format");
+    };
+    assert_eq!(args.label, "DATA");
+
+    let Some(Command::Check(args)) = parse(&["check", "/dev/sdb", "--full", "--json"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected check");
+    };
+    assert!(args.full && args.common.json);
+    assert!(parse(&["check"]).is_err() && parse(&["format"]).is_err());
+    assert!(
+        parse(&["check", "/dev/sdb"])
+            .unwrap()
+            .command
+            .unwrap()
+            .needs_root(false)
+    );
+}
+
+#[test]
+fn format_and_check_only_take_detected_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim.bin");
+    std::fs::write(&victim, b"precious").unwrap();
+    for name in ["format", "check"] {
+        let command = parse(&[name, victim.to_str().unwrap(), "-y"])
+            .unwrap()
+            .command
+            .unwrap();
+        let (code, _, err) = run_captured(&command, None);
+        assert_eq!(code, EXIT_REFUSED, "{name}");
+        assert!(
+            err.contains("not a detected drive") || err.contains("demo mode"),
+            "{name}: {err}"
+        );
+    }
+    assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+}
+
+#[test]
+fn the_capacity_verdict_is_plain() {
+    use flashkraft_core::flash_helper::tools::CapacityReport;
+    let gib = 1024 * 1024 * 1024;
+    let genuine = CapacityReport {
+        claimed_bytes: 64 * gib,
+        usable_bytes: 64 * gib,
+        full: false,
+        probes: 2049,
+        bad_probes: 0,
+    };
+    let text = capacity_verdict("/dev/sdb", &genuine);
+    assert!(
+        text.contains("genuine") && text.contains("samples"),
+        "{text}"
+    );
+    assert!(
+        capacity_verdict(
+            "/dev/sdb",
+            &CapacityReport {
+                full: true,
+                ..genuine.clone()
+            }
+        )
+        .contains("every byte")
+    );
+
+    let fake = CapacityReport {
+        usable_bytes: 8 * gib,
+        bad_probes: 1790,
+        ..genuine
+    };
+    let text = capacity_verdict("/dev/sdb", &fake);
+    assert!(text.contains("NOT what it claims"), "{text}");
+    assert!(text.contains("1790 of 2049"), "{text}");
+}

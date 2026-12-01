@@ -132,6 +132,8 @@ fn refusals_exit_with_2_and_say_why() {
             &["backup", "/dev/sdb", "/tmp/flashkraft-never-written.img"],
             "demo mode",
         ),
+        (&["format", "/dev/sdb", "-y"], "demo mode"),
+        (&["check", "/dev/sdb", "-y"], "demo mode"),
     ];
     for (args, reason) in cases {
         let out = run(dir.path(), args);
@@ -172,7 +174,7 @@ fn help_and_version_describe_the_commands() {
     let help = run(dir.path(), &["--help"]);
     assert!(help.status.success());
     let out = text(&help.stdout);
-    for command in ["list", "flash", "clone", "backup"] {
+    for command in ["list", "flash", "clone", "backup", "format", "check"] {
         assert!(out.contains(command), "{command} missing from --help");
     }
     let version = run(dir.path(), &["--version"]);

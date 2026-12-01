@@ -268,3 +268,60 @@ fn a_drive_is_backed_up_and_the_image_unpacks_to_it() {
         .expect("unpack the backup");
     assert!(unpacked == data);
 }
+
+/// Format: afterwards the kernel sees one FAT partition and can mount it.
+#[test]
+#[ignore = "needs root, losetup and mount"]
+fn a_formatted_drive_is_mounted_by_the_kernel() {
+    require_root();
+    let mut disk = LoopDevice::new(64 * 1024 * 1024);
+    let (tx, _rx) = mpsc::channel();
+    let report = flashkraft_core::flash_helper::tools::format_drive(
+        &disk.device,
+        "kernel",
+        &tx,
+        &AtomicBool::new(false),
+    )
+    .expect("format");
+    assert_eq!(report.label, "KERNEL");
+
+    // Mount the partition by its offset (partition nodes of loop devices
+    // need `losetup -P`; this works everywhere).
+    let mount_point = disk._dir.path().join("mnt");
+    std::fs::create_dir(&mount_point).expect("mount point");
+    run(
+        "mount",
+        &[
+            "-o",
+            "loop,offset=1048576",
+            &disk.device,
+            mount_point.to_str().expect("utf-8 path"),
+        ],
+    );
+    disk.mount_point = Some(mount_point.clone());
+    std::fs::write(mount_point.join("hello.txt"), b"hi").expect("write a file");
+    assert_eq!(
+        std::fs::read(mount_point.join("hello.txt")).expect("read it back"),
+        b"hi"
+    );
+}
+
+/// Capacity check on a real block device: a genuine one passes.
+#[test]
+#[ignore = "needs root and losetup"]
+fn a_genuine_block_device_passes_the_capacity_check() {
+    require_root();
+    let disk = LoopDevice::new(32 * 1024 * 1024);
+    let (tx, _rx) = mpsc::channel();
+    for full in [false, true] {
+        let report = flashkraft_core::flash_helper::tools::check_capacity(
+            &disk.device,
+            full,
+            &tx,
+            &AtomicBool::new(false),
+        )
+        .expect("check");
+        assert!(report.genuine(), "full={full}: {report:?}");
+        assert_eq!(report.claimed_bytes, 32 * 1024 * 1024);
+    }
+}
