@@ -33,7 +33,11 @@ export const APP = {
     categories: [
         Utility,
         System
-    ]
+    ],
+    desktop_ids: {
+        flashkraft: "io.github.sorinirimies.FlashKraft"
+    },
+    icon: "io.github.sorinirimies.FlashKraft"
 }
 
 # Crates published to crates.io, dependencies first.

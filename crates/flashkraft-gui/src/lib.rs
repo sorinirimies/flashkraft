@@ -92,7 +92,7 @@ pub fn run_gui() -> iced::Result {
 
 /// Wayland `app_id` and X11 `WM_CLASS` of the window. Desktops match it against the
 /// `.desktop` file name and its `StartupWMClass` for the icon and window grouping.
-pub const APP_ID: &str = "flashkraft";
+pub const APP_ID: &str = "io.github.sorinirimies.FlashKraft";
 
 /// Side of the embedded window icon, in pixels.
 const ICON_SIZE: u32 = 128;

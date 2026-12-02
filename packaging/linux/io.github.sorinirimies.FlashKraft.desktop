@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=FlashKraft
+Comment=Write an OS image to one USB stick or ten at once
+Exec=flashkraft
+Icon=io.github.sorinirimies.FlashKraft
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Keywords=usb;flash;iso;image;sd card;bootable;writer;
+StartupWMClass=io.github.sorinirimies.FlashKraft
+StartupNotify=true

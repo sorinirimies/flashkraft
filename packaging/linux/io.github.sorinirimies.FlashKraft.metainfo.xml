@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.sorinirimies.FlashKraft</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>FlashKraft</name>
+  <summary>Write an OS image to one USB stick or ten at once</summary>
+  <description>
+    <p>FlashKraft writes ISO, IMG and compressed images to USB sticks and SD cards, and verifies what it wrote. Pure Rust from the window down to the block device.</p>
+    <ul>
+      <li>Flash several drives at once, each with its own progress</li>
+      <li>Verified writes; bmap files skip the empty blocks</li>
+      <li>Safe drive selection: system and oversized drives are refused</li>
+      <li>Drive tools: wipe, format, check</li>
+      <li>The same app as a terminal UI and a local web dashboard</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.sorinirimies.FlashKraft.desktop</launchable>
+  <url type="homepage">https://github.com/sorinirimies/flashkraft</url>
+  <url type="bugtracker">https://github.com/sorinirimies/flashkraft/issues</url>
+  <url type="vcs-browser">https://github.com/sorinirimies/flashkraft</url>
+  <developer id="io.github.sorinirimies"><name>Sorin Albu-Irimies</name></developer>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/sorinirimies/flashkraft/v3.0.0/docs/media/gui-ready.png</image>
+      <caption>Image and drives chosen, ready to flash</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/sorinirimies/flashkraft/v3.0.0/docs/media/gui-flashing.png</image>
+      <caption>Flashing with live progress</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>System</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>usb</keyword>
+    <keyword>flash</keyword>
+    <keyword>iso</keyword>
+    <keyword>bootable</keyword>
+  </keywords>
+  <provides><binary>flashkraft</binary></provides>
+  <supports><control>keyboard</control><control>pointing</control></supports>
+  <releases>
+    <release version="3.0.0" date="2026-12-01"/>
+  </releases>
+</component>

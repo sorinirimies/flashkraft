@@ -331,11 +331,35 @@ flashkraft-tui check /dev/sdb                        # fake-capacity test (erase
 
 ## Installing
 
+| Where | How |
+|---|---|
+| macOS (Homebrew) | `brew install --cask sorinirimies/tap/flashkraft` (the app), `brew install sorinirimies/tap/flashkraft-tui sorinirimies/tap/flashkraft-web` |
+| Linux (Homebrew) | the formulae above, without the cask |
+| Windows (winget) | `winget install SorinIrimies.FlashKraft` |
+| Windows (Scoop) | `scoop bucket add sorinirimies https://github.com/sorinirimies/scoop-bucket`, then `scoop install sorinirimies/flashkraft` |
+| Debian 12+, Ubuntu 22.04+, Pop!_OS, Mint (apt) | add the repository once ([below](#apt-repository)); updates then come with the system |
+| Fedora (COPR) | `sudo dnf copr enable sorinirimies/flashkraft && sudo dnf install flashkraft flashkraft-tui` |
+| openSUSE Tumbleweed (OBS) | add `home:sorinirimies:flashkraft` from build.opensuse.org, then `zypper install flashkraft` |
+| Arch (AUR) | `paru -S flashkraft-bin` (prebuilt) or `paru -S flashkraft` (built from source) |
+| Nix / NixOS | [below](#nix) |
+| Rust | `cargo install flashkraft` (desktop), `flashkraft-tui` (terminal), `flashkraft-web` (browser) |
+
+Not on Snap or Flathub: their sandboxes cannot raise privileges, so they could not write a drive.
+
+<a id="apt-repository"></a>
+**apt repository** (amd64 and arm64, signed):
+
 ```sh
-cargo install flashkraft-tui     # terminal
-cargo install flashkraft         # desktop
-cargo install flashkraft-web     # browser
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://sorinirimies.github.io/flashkraft/flashkraft.gpg | sudo tee /etc/apt/keyrings/flashkraft.gpg > /dev/null
+curl -fsSL https://sorinirimies.github.io/flashkraft/flashkraft.sources | sudo tee /etc/apt/sources.list.d/flashkraft.sources > /dev/null
+sudo apt update
+sudo apt install flashkraft flashkraft-tui flashkraft-web
 ```
+
+**Arch without the AUR:** every release attaches a `PKGBUILD` (`curl -fsSLO https://github.com/sorinirimies/flashkraft/releases/latest/download/PKGBUILD && makepkg -si`).
+
+**macOS:** the app is not notarized, so after installing run `xattr -dr com.apple.quarantine /Applications/FlashKraft.app` once.
 
 Release archives and packages are on the [releases page](https://github.com/sorinirimies/flashkraft/releases). No install step sets a setuid bit; see [Privileges](#privileges) for how root is obtained and for the optional setuid install.
 
