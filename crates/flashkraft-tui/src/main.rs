@@ -23,8 +23,11 @@ fn main() -> anyhow::Result<()> {
 
     // A command: do it and leave. No interface, no async runtime.
     if let Some(command) = &cli.command {
-        flashkraft_core::flash_helper::initialize_privileges(command.needs_root(demo))
-            .map_err(anyhow::Error::msg)?;
+        // Demo mode never opens a device, so root is neither needed nor refused.
+        if !demo {
+            flashkraft_core::flash_helper::initialize_privileges(command.needs_root(demo))
+                .map_err(anyhow::Error::msg)?;
+        }
         std::process::exit(flashkraft_tui::cli::run_with_stdio(command));
     }
 
