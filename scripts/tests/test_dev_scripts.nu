@@ -9,12 +9,18 @@ use ../tools.nu [TOOLS TARGETS missing install_args]
 use ../gitea_run.nu [dispatch_url]
 use ../ci/fuzz_all.nu [fuzz_args toolchains FALLBACK_DAYS]
 
-def "test remotes: both hosts, github first" [] {
-    assert equal ($REMOTES | columns) ["origin" "gitea-starscream"]
+def "test remotes: all three hosts, github first" [] {
+    assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "gitea-microlab"]
+}
+
+def "test remotes: the urls are the ones git has" [] {
+    assert equal $REMOTES.gitea-microlab "ssh://git@192.168.1.204:30009/sorin/flashkraft.git"
+    assert equal $REMOTES.gitea-starscream "gitea@192.168.1.44:sorin/flashkraft.git"
 }
 
 def "test remotes: unconfigured remotes are skipped" [] {
     assert equal (targets ["gitea-starscream" "upstream"]) ["gitea-starscream"]
+    assert equal (targets ["gitea-microlab" "origin"]) ["origin" "gitea-microlab"]
     assert equal (targets []) []
 }
 

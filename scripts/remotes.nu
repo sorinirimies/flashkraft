@@ -2,7 +2,8 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # FlashKraft — One git operation on every remote
 # ──────────────────────────────────────────────────────────────────────────────
-# GitHub (origin) and Gitea (gitea-starscream) are independent hosts, no mirroring.
+# GitHub (origin) and the two Gitea hosts (gitea-starscream, gitea-microlab) are
+# independent, no mirroring.
 # Unconfigured remotes are skipped; a failing remote doesn't stop the others, but
 # the run fails at the end.
 #
@@ -16,6 +17,7 @@
 export const REMOTES = {
     origin: "git@github.com:sorinirimies/flashkraft.git"
     gitea-starscream: "gitea@192.168.1.44:sorin/flashkraft.git"
+    gitea-microlab: "ssh://git@192.168.1.204:30009/sorin/flashkraft.git"
 }
 
 # The wanted remotes that are configured, in REMOTES order.
