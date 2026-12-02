@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily clean-up of the Gitea Actions runner's Docker leftovers
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+# A machine that was off at 04:15 runs it at the next start.
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

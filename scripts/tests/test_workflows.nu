@@ -186,3 +186,36 @@ def "test workflows: gitea checks the msrv like github" [] {
 }
 
 def main [] { run-tests }
+
+# ── runner host upkeep (scripts/ops) ─────────────────────────────────────────
+
+def "test ops: the prune timer starts the prune service and is enabled by install" [] {
+    let timer = (open --raw scripts/ops/flashkraft-runner-prune.timer)
+    assert ($timer | str contains "OnCalendar=")
+    assert ($timer | str contains "Persistent=true")
+    assert ($timer | str contains "WantedBy=timers.target")
+    # A timer starts the service of the same name.
+    assert (("scripts/ops/flashkraft-runner-prune.service" | path exists))
+}
+
+def "test ops: the prune only touches what is unused and old" [] {
+    let service = (open --raw scripts/ops/flashkraft-runner-prune.service)
+    let lines = ($service | lines | where {|l| $l | str starts-with "ExecStart=" })
+    assert equal ($lines | length) 2
+    for l in $lines {
+        assert ($l | str contains "--force") $l
+        assert ($l | str contains "--filter until=") $"a prune without an age limit could remove a starting job's network: ($l)"
+    }
+    assert ($service | str contains "network prune")
+    assert not ($service | str contains "system prune") "system prune also removes volumes' dependencies; keep it narrow"
+    assert not ($service | str contains "--volumes")
+}
+
+def "test ops: the address pool file is valid and not the LAN" [] {
+    let pools = (open scripts/ops/runner-docker-pools.json | get default-address-pools)
+    assert equal ($pools | length) 1
+    assert equal $pools.0.size 24
+    # The runner's LAN is 192.168.1.0/24; the pool must stay clear of it.
+    assert not ($pools.0.base | str starts-with "192.168.")
+}
+

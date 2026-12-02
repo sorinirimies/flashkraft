@@ -1,0 +1,14 @@
+[Unit]
+Description=Remove unused Docker networks left behind by Gitea Actions jobs
+Documentation=https://github.com/sorinirimies/flashkraft/blob/main/scripts/ops/README.md
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+# Only networks no container uses, and only those older than six hours: a job
+# that is starting right now has a young network and is never touched.
+ExecStart=/usr/bin/docker network prune --force --filter until=6h
+# Dangling images and stopped containers fill the disk the same way.
+ExecStart=/usr/bin/docker image prune --force --filter until=168h
+Nice=10
