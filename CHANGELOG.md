@@ -4,6 +4,44 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [3.0.1](https://github.com/sorinirimies/flashkraft/compare/v3.0.0...v3.0.1) — 2026-12-09
+
+### ✨ Features
+
+- Pictures taken by the app itself; Ctrl+O for the TUI's drive tools ([`c1cfeeb`](https://github.com/sorinirimies/flashkraft/commit/c1cfeebf841a787c2510b0dd0015f5951007b1d3))
+
+### 🐛 Bug fixes
+
+- **tui:** Skip the root guard for commands in demo mode (CI runs as root) ([`eb6fdea`](https://github.com/sorinirimies/flashkraft/commit/eb6fdeade267c2d1984072fd086bc4153809d7b2))
+- **core:** Let go of the drive before announcing that the flash is done ([`6133f42`](https://github.com/sorinirimies/flashkraft/commit/6133f429e1cf7d6ad320213424f2f2b037d9920c))
+- **web:** Demo mode set by FLASHKRAFT_DEMO=1 no longer asks for root ([`4cdb20d`](https://github.com/sorinirimies/flashkraft/commit/4cdb20d70f3d1656f614272005572c5e1a1b62e7))
+
+### 📚 Documentation
+
+- New GIFs and screenshots for the current state ([`570e2aa`](https://github.com/sorinirimies/flashkraft/commit/570e2aad8315c2987b12e0305d1aad899f0200a6))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-09 ([`bd47ef8`](https://github.com/sorinirimies/flashkraft/commit/bd47ef882029a4295afea3e57bbe1be3ca2e2b38))
+- Nightly cargo update 2026-12-05 ([`d4cc360`](https://github.com/sorinirimies/flashkraft/commit/d4cc36065234a44910aaa0acb92b88db4683aa35))
+- Nightly cargo update 2026-12-04 ([`78de9a0`](https://github.com/sorinirimies/flashkraft/commit/78de9a0dc309fe47a9a03d57a3b85bb03925c83d))
+- Nightly cargo update 2026-12-02 ([`746d4e0`](https://github.com/sorinirimies/flashkraft/commit/746d4e061d2cc5c6999514d157e5cd646a6ff641))
+
+### 📦 Build
+
+- **just:** Add gitea-microlab to the remotes every push/pull/release command covers ([`576570c`](https://github.com/sorinirimies/flashkraft/commit/576570cefc9fac33d88f215181c7a49a4ab240bb))
+
+### 🔄 CI and release
+
+- Make the Codeberg mirror push race-free and overwrite a diverged mirror ([`beecf92`](https://github.com/sorinirimies/flashkraft/commit/beecf920f8f665f1c99d29114cd0ae080fd7c43b))
+- Cancel superseded runs (concurrency group) ([`4b91472`](https://github.com/sorinirimies/flashkraft/commit/4b914723704819f57fc757b0980daffc7a692795))
+- Fix workflow parity tests for the Codeberg mirror; deps: serde_json 1.0.157 ([`95ea284`](https://github.com/sorinirimies/flashkraft/commit/95ea284b04152d8aefb678412dd7bd7a7a19ede0))
+- Skip the Git LFS pre-push check when mirroring to Codeberg ([`f3f70ba`](https://github.com/sorinirimies/flashkraft/commit/f3f70baeb929b00c6433c28603d19647404c2506))
+- Mirror the default branch and tags to Codeberg ([`7dfa682`](https://github.com/sorinirimies/flashkraft/commit/7dfa6828bffdee2ab4f066e66ce0876aa8dd996f))
+- Run macOS nightly in macos.yml, not on every push ([`0581b3a`](https://github.com/sorinirimies/flashkraft/commit/0581b3ae77355f5041062f2646405aab6512e496))
+- **auto-merge:** Gate on dependabot/ head branch, not actor (#5) ([`d079608`](https://github.com/sorinirimies/flashkraft/commit/d079608de463cc6c411120f6a46927437df445f4))
+- **packaging:** Publish like gitkraft - Homebrew, Scoop, winget, AUR (+bin), apt repo, COPR and OBS ([`ad0fd44`](https://github.com/sorinirimies/flashkraft/commit/ad0fd444a9dad5db111061a1aadf097d1edece88))
+
 ## [3.0.0](https://github.com/sorinirimies/flashkraft/compare/v2.5.3...v3.0.0) — 2026-12-01
 
 ### ⚠️ Breaking changes
