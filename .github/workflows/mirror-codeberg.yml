@@ -1,7 +1,7 @@
 name: Mirror to Codeberg
 
 # Codeberg is a read-only mirror of this repository: the default branch and the tags are
-# pushed there after every push to GitHub (fast-forward only). No CI, secrets or releases
+# pushed there after every push to GitHub (fast-forward; a diverged Codeberg branch is overwritten). No CI, secrets or releases
 # run on Codeberg.
 # Secret: CODEBERG_TOKEN, a Codeberg access token with write:repository. Without it the job
 # only prints a notice.
@@ -42,6 +42,22 @@ jobs:
           fi
           basic=$(printf '%s:%s' "$CODEBERG_USER" "$CODEBERG_TOKEN" | base64 -w0)
           echo "::add-mask::$basic"
-          git -c "http.extraheader=Authorization: Basic $basic" push \
-            "https://codeberg.org/${GITHUB_REPOSITORY}.git" \
-            "refs/remotes/origin/${BRANCH}:refs/heads/${BRANCH}" --tags
+          url="https://codeberg.org/${GITHUB_REPOSITORY}.git"
+          auth="http.extraheader=Authorization: Basic $basic"
+          # Always mirror the newest GitHub tip, not the commit this run was triggered
+          # for: an older queued run must never try to push a stale ref.
+          git fetch --no-tags origin "$BRANCH"
+          tip=$(git rev-parse "refs/remotes/origin/${BRANCH}")
+          # Codeberg is a read-only mirror: if it diverged (commits pushed there by hand),
+          # GitHub wins. The lease only overwrites the exact ref we just looked at.
+          remote=$(git -c "$auth" ls-remote "$url" "refs/heads/${BRANCH}" | cut -f1)
+          if [ -n "$remote" ] && ! git cat-file -e "${remote}^{commit}" 2>/dev/null; then
+            echo "::warning::Codeberg ${BRANCH} (${remote}) has commits GitHub lacks: overwriting"
+            git -c "$auth" push --force-with-lease="refs/heads/${BRANCH}:${remote}" "$url" \
+              "${tip}:refs/heads/${BRANCH}"
+          elif [ -n "$remote" ] && git merge-base --is-ancestor "$tip" "$remote"; then
+            echo "Codeberg already has $tip"
+          else
+            git -c "$auth" push "$url" "${tip}:refs/heads/${BRANCH}"
+          fi
+          git -c "$auth" push "$url" --tags
