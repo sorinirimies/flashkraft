@@ -32,6 +32,7 @@ tui-piechart = { workspace = true }
 tui-checkbox = { workspace = true }
 tui-spinner  = { workspace = true }
 tui-nuances  = { workspace = true }
+tui-dialogs  = { workspace = true }
 
 # ── Filesystem helpers ────────────────────────────────────────────────────────
 dirs   = { workspace = true }

@@ -1759,6 +1759,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tui-checkbox",
+ "tui-dialogs",
  "tui-file-explorer",
  "tui-nuances",
  "tui-piechart",
@@ -6691,6 +6692,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c58a691322aaf315585a8c6e4d61aff48900071fc00a5c1e5f84f5494fc59be"
 dependencies = [
  "ratatui",
+]
+
+[[package]]
+name = "tui-dialogs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3d926af84dc54e7d6314e8987f93a3f350b3009df6fc872088a407858acb385"
+dependencies = [
+ "ratatui",
+ "unicode-width",
 ]
 
 [[package]]

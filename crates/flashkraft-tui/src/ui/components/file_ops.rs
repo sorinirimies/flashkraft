@@ -1,5 +1,20 @@
 use super::super::*;
 
+/// The colours of every dialog, from the active theme.
+pub(in crate::ui) fn dialog_theme(pal: &tui_nuances::Theme) -> tui_dialogs::DialogTheme {
+    let t = tui_dialogs::DialogTheme::default()
+        .accent(pal.accent)
+        .success(pal.success)
+        .warning(pal.warning)
+        .error(pal.error)
+        .muted(pal.muted)
+        .foreground(pal.foreground);
+    match pal.background {
+        Some(bg) if bg != Color::Reset => t.background(bg),
+        _ => t,
+    }
+}
+
 pub(in crate::ui) fn render_file_op_modal(
     frame: &mut Frame,
     title: &str,
@@ -7,44 +22,17 @@ pub(in crate::ui) fn render_file_op_modal(
     area: Rect,
     pal: &tui_nuances::Theme,
 ) {
-    let w = 60u16;
-    let h = 7u16;
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 2;
-    let modal = Rect {
-        x,
-        y,
-        width: w.min(area.width),
-        height: h.min(area.height),
-    };
-    frame.render_widget(Clear, modal);
-    let lines = vec![
-        Line::from(vec![]),
-        Line::from(Span::styled(
-            format!("  {body}"),
-            Style::default().fg(pal.foreground),
-        )),
-        Line::from(vec![]),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                " y ",
-                Style::default()
-                    .fg(pal.success)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            ),
-            Span::styled(" Yes       ", Style::default().fg(pal.success)),
-            Span::styled(
-                " n / Esc ",
-                Style::default()
-                    .fg(pal.muted)
-                    .add_modifier(Modifier::REVERSED),
-            ),
-            Span::styled(" No", Style::default().fg(pal.muted)),
-        ]),
-    ];
-    let popup = Paragraph::new(lines).block(themed_block!(title, pal.accent, pal.accent));
-    frame.render_widget(popup, modal);
+    let dialog = tui_dialogs::Dialog::new(title.trim())
+        .theme(dialog_theme(pal))
+        .width(tui_dialogs::Size::Fixed(60))
+        .message(body)
+        .hint("y: Yes    n / Esc: No")
+        .hint_style(
+            Style::default()
+                .fg(pal.success)
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_widget(&dialog, area);
 }
 
 pub(in crate::ui) fn render_file_op_status(

@@ -22,51 +22,15 @@ pub(in crate::ui) fn render_error(
         pal,
     );
 
-    let dialog = centred_rect(body, 62, 10);
-    frame.render_widget(Clear, dialog);
-
-    let text = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "  \u{2715}  An error occurred:",
-            Style::default().fg(pal.error).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  {}", app.error_message),
-            Style::default().fg(pal.foreground),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Press ", Style::default().fg(pal.muted)),
-            Span::styled(
-                "[R / Enter]",
-                Style::default()
-                    .fg(pal.success)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" to start over  or  ", Style::default().fg(pal.muted)),
-            Span::styled(
-                "[Q / Esc]",
-                Style::default().fg(pal.error).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" to quit.", Style::default().fg(pal.muted)),
-        ]),
-    ];
-
-    let para = Paragraph::new(text)
-        .block(
-            Block::default()
-                .title(Span::styled(
-                    " \u{2715}  FlashKraft Error ",
-                    Style::default().fg(pal.error).add_modifier(Modifier::BOLD),
-                ))
-                .title_alignment(Alignment::Center)
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(pal.error)),
-        )
-        .wrap(Wrap { trim: true });
-
-    frame.render_widget(para, dialog);
+    let dialog = tui_dialogs::Dialog::new("FlashKraft Error")
+        .theme(dialog_theme(pal))
+        .tone(tui_dialogs::Tone::Error)
+        .show_icon(true)
+        .border_type(BorderType::Rounded)
+        .title_alignment(Alignment::Center)
+        .width(tui_dialogs::Size::Fixed(62))
+        .message(format!("An error occurred:\n\n{}", app.error_message))
+        .hint("R / Enter: start over    Q / Esc: quit")
+        .hint_style(Style::default().fg(pal.muted));
+    frame.render_widget(&dialog, body);
 }
