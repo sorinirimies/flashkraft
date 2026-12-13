@@ -4,6 +4,18 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [3.0.2](https://github.com/sorinirimies/flashkraft/compare/v3.0.1...v3.0.2) — 2026-12-13
+
+### ♻️ Refactor
+
+- **tui:** Use the tui-dialogs crate for the error and file-op confirm dialogs ([`8895817`](https://github.com/sorinirimies/flashkraft/commit/88958173ce376669c534caa2da938556edd76ef8))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-12 ([`a7537a5`](https://github.com/sorinirimies/flashkraft/commit/a7537a5234ee1fac989aa20f7aa7f5b88ecfc71d))
+- Nightly cargo update 2026-12-11 ([`d6f2b72`](https://github.com/sorinirimies/flashkraft/commit/d6f2b7292d7815280b8b36467a638b84ad56910c))
+- Nightly cargo update 2026-12-10 ([`a7889e6`](https://github.com/sorinirimies/flashkraft/commit/a7889e68529adadcc601fa3728259ef8b8b0738c))
+
 ## [3.0.1](https://github.com/sorinirimies/flashkraft/compare/v3.0.0...v3.0.1) — 2026-12-09
 
 ### ✨ Features

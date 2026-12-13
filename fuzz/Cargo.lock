@@ -1522,7 +1522,7 @@ checksum = "0ce7134b9999ecaf8bcd65542e436736ef32ddca1b3e06094cb6ec5755203b80"
 
 [[package]]
 name = "flashkraft"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "flashkraft-core",
  "futures",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "flashkraft-core"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "bzip2",
  "dirs",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "flashkraft-tui"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1594,6 +1594,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tui-checkbox",
+ "tui-dialogs",
  "tui-file-explorer",
  "tui-nuances",
  "tui-piechart",
@@ -5931,6 +5932,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c58a691322aaf315585a8c6e4d61aff48900071fc00a5c1e5f84f5494fc59be"
 dependencies = [
  "ratatui",
+]
+
+[[package]]
+name = "tui-dialogs"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99368d79fd291966b9b72ed8078857f4a37e739711c83648c20abff7c36a29e2"
+dependencies = [
+ "ratatui",
+ "unicode-width",
 ]
 
 [[package]]
