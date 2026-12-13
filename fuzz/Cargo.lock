@@ -1598,7 +1598,7 @@ dependencies = [
  "tui-file-explorer",
  "tui-nuances",
  "tui-piechart",
- "tui-slider",
+ "tui-slider 0.3.4",
  "tui-spinner",
  "winres",
 ]
@@ -4486,9 +4486,9 @@ dependencies = [
 
 [[package]]
 name = "ratatui-image"
-version = "11.1.0"
+version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9593d10c61ec2007f429d1fafc4f4a19fecdbae4d06b531a2d505227fb82f5ea"
+checksum = "0be0d5b279af3c6d1b269feeaa9a8faddb36a85944c6881b0b509a103e6953d7"
 dependencies = [
  "base64-simd",
  "flate2",
@@ -4939,15 +4939,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "safe_arch"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
-dependencies = [
- "bytemuck",
-]
 
 [[package]]
 name = "same-file"
@@ -5893,9 +5884,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trash"
-version = "5.4.0"
+version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7363f9516b65bd2e855f4e6c3338b1a98efc2773c25349c958908897e1170ded"
+checksum = "29864d81a3067d5e29eafc266c59115762e23bc535dc9146179e8fa15072c07f"
 dependencies = [
  "jiff",
  "libc",
@@ -5907,7 +5898,6 @@ dependencies = [
  "scopeguard",
  "urlencoding",
  "windows 0.62.2",
- "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -5936,9 +5926,9 @@ dependencies = [
 
 [[package]]
 name = "tui-dialogs"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99368d79fd291966b9b72ed8078857f4a37e739711c83648c20abff7c36a29e2"
+checksum = "e02e3914495480d2c52653c7d404b738382bbd2ac59eb5d06a3a7214fdf1928a"
 dependencies = [
  "ratatui",
  "unicode-width",
@@ -5946,9 +5936,9 @@ dependencies = [
 
 [[package]]
 name = "tui-file-explorer"
-version = "4.0.10"
+version = "4.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54022a51672b249356d9af27d496d51edecc6d45be2a6f297e531b92a029a5e5"
+checksum = "b6ac90de50d5437a41f2f8d847367debacc6d85c6e79ddd5173e2e6a73410047"
 dependencies = [
  "clap",
  "crossterm",
@@ -5962,9 +5952,10 @@ dependencies = [
  "tar",
  "toml 1.2.3+spec-1.1.0",
  "trash",
+ "tui-dialogs",
  "tui-nuances",
- "tui-slider",
- "windows-sys 0.61.2",
+ "tui-slider 0.4.10",
+ "windows-sys 0.101.0",
  "zip",
 ]
 
@@ -5994,6 +5985,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa5a6ee84447b4cd5ed3fc49380fc9622a099f27a6a72ae918e4472d1f7e0c64"
 dependencies = [
  "ratatui",
+ "unicode-width",
+]
+
+[[package]]
+name = "tui-slider"
+version = "0.4.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66425298af4a304944a4e0d3f3f339896b3ab43fad6a54cb6bf363891588c046"
+dependencies = [
+ "ratatui",
+ "tui-nuances",
  "unicode-width",
 ]
 
@@ -6675,12 +6677,11 @@ dependencies = [
 
 [[package]]
 name = "wide"
-version = "1.7.1"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
 dependencies = [
  "bytemuck",
- "safe_arch",
 ]
 
 [[package]]
