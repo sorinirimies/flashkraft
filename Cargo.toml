@@ -64,7 +64,7 @@ tui-piechart = "1.0.2"
 tui-checkbox = "0.4.6"
 tui-spinner  = "0.4.19"
 tui-nuances  = "0.1.11"
-tui-dialogs  = "0.1"
+tui-dialogs  = "0.3"
 
 # CLI (clap) — web binary
 clap         = { version = "4", features = ["derive", "env"] }
