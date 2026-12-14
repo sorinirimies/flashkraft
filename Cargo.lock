@@ -1759,7 +1759,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tui-checkbox",
- "tui-dialogs 0.3.1",
+ "tui-dialogs",
  "tui-file-explorer",
  "tui-nuances",
  "tui-piechart",
@@ -4509,9 +4509,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
+checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qoi"
@@ -4958,13 +4958,16 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
-version = "0.41.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
 dependencies = [
  "bytemuck",
+ "foldhash 0.2.0",
  "font-types 0.12.7",
  "once_cell",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -5503,12 +5506,15 @@ dependencies = [
 
 [[package]]
 name = "skrifa"
-version = "0.44.0"
+version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
+checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
 dependencies = [
  "bytemuck",
- "read-fonts 0.41.0",
+ "once_cell",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -5726,11 +5732,11 @@ checksum = "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb"
 
 [[package]]
 name = "swash"
-version = "0.2.10"
+version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
+checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.50.0",
  "yazi",
  "zeno",
 ]
@@ -6683,16 +6689,6 @@ dependencies = [
 
 [[package]]
 name = "tui-dialogs"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e02e3914495480d2c52653c7d404b738382bbd2ac59eb5d06a3a7214fdf1928a"
-dependencies = [
- "ratatui",
- "unicode-width",
-]
-
-[[package]]
-name = "tui-dialogs"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36ee8d60c74e2ac486bc41ce895dd01b50dc48f872973356345e64cad34302f5"
@@ -6703,9 +6699,9 @@ dependencies = [
 
 [[package]]
 name = "tui-file-explorer"
-version = "4.0.15"
+version = "4.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aee0008e7638619011e16cf21353cd117279a87bd1081c99258f65ef8448a33c"
+checksum = "8298c38837023b2d7d606bdba91b21170cdad2bc7734317a7e4baa2913e8b08b"
 dependencies = [
  "clap",
  "crossterm",
@@ -6719,7 +6715,7 @@ dependencies = [
  "tar",
  "toml 1.2.3+spec-1.1.0",
  "trash",
- "tui-dialogs 0.1.2",
+ "tui-dialogs",
  "tui-nuances",
  "tui-slider 0.4.10",
  "windows-sys 0.101.0",
