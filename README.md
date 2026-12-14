@@ -340,7 +340,7 @@ flashkraft-tui check /dev/sdb                        # fake-capacity test (erase
 | Debian 12+, Ubuntu 22.04+, Pop!_OS, Mint (apt) | add the repository once ([below](#apt-repository)); updates then come with the system |
 | Fedora (COPR) | `sudo dnf copr enable sorinirimies/flashkraft && sudo dnf install flashkraft flashkraft-tui` |
 | openSUSE Tumbleweed (OBS) | add `home:sorinirimies:flashkraft` from build.opensuse.org, then `zypper install flashkraft` |
-| Arch (AUR) | `paru -S flashkraft-bin` (prebuilt) or `paru -S flashkraft` (built from source) |
+| Arch, EndeavourOS, Manjaro | `yay -S flashkraft` after adding the repository once ([below](#arch-linux)) |
 | Nix / NixOS | [below](#nix) |
 | Rust | `cargo install flashkraft` (desktop), `flashkraft-tui` (terminal), `flashkraft-web` (browser) |
 
@@ -356,8 +356,6 @@ curl -fsSL https://sorinirimies.github.io/flashkraft/flashkraft.sources | sudo t
 sudo apt update
 sudo apt install flashkraft flashkraft-tui flashkraft-web
 ```
-
-**Arch without the AUR:** every release attaches a `PKGBUILD` (`curl -fsSLO https://github.com/sorinirimies/flashkraft/releases/latest/download/PKGBUILD && makepkg -si`).
 
 **macOS:** the app is not notarized, so after installing run `xattr -dr com.apple.quarantine /Applications/FlashKraft.app` once.
 
@@ -417,6 +415,52 @@ FLASHKRAFT_DEMO=1 cargo run -p flashkraft-tui
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+### Arch Linux
+<a id="arch-linux"></a>
+
+Works on Arch, EndeavourOS, Manjaro and CachyOS (x86_64). Prebuilt packages come from the
+[arch-repo](https://github.com/sorinirimies/arch-repo) pacman repository, which repacks each
+release, so `yay`, `paru` and `pacman` find FlashKraft by name and updates come with
+`yay -Syu`. The package installs `flashkraft`, `flashkraft-tui` and `flashkraft-web`, the desktop entries and the icons.
+
+**1. Add the repository, once** (safe to run again). bash, zsh or any POSIX `sh`:
+
+```sh
+U=https://github.com/sorinirimies/arch-repo/releases/download/x86_64
+grep -q '^\[sorinirimies\]' /etc/pacman.conf || printf '\n[sorinirimies]\nSigLevel = Optional TrustAll\nServer = %s\n' "$U" | sudo tee -a /etc/pacman.conf >/dev/null
+```
+
+Nushell:
+
+```nu
+let url = "https://github.com/sorinirimies/arch-repo/releases/download/x86_64"
+if not (open --raw /etc/pacman.conf | str contains "[sorinirimies]") {
+    $"\n[sorinirimies]\nSigLevel = Optional TrustAll\nServer = ($url)\n" | ^sudo tee -a /etc/pacman.conf | ignore
+}
+```
+
+**2. Install:**
+
+```sh
+sudo pacman -Syu flashkraft      # or: yay -S flashkraft
+```
+
+**Check it:** `pacman -Si flashkraft` shows `Repository : sorinirimies`.
+
+**Troubleshooting**
+
+| You see | Fix |
+|---|---|
+| `target not found: flashkraft` | Run `sudo pacman -Sy` (or `yay -Syu`) first; check `pacman-conf --repo=sorinirimies Server` prints the URL on one line. |
+| `failed retrieving file … .sig` / `404` | The `SigLevel` line is missing or split over two lines. Open `/etc/pacman.conf` and make the block exactly three lines (`[sorinirimies]`, `SigLevel = Optional TrustAll`, `Server = …`). |
+| `unknown trust` / `invalid or corrupted package` | The repo is not signed yet; keep `SigLevel = Optional TrustAll` until the signed setup is announced in the arch-repo README. |
+| `error: unable to lock database` | Another pacman or yay is running; wait for it, or remove `/var/lib/pacman/db.lck` if none is. |
+
+**Remove:** `sudo pacman -Rns flashkraft`; to drop the repository too, delete the `[sorinirimies]` block from `/etc/pacman.conf`.
+
+The repository is unsigned for now, so the packages are only protected by HTTPS from GitHub.
+Prefer to build it yourself? Use `cargo install` or build from source.
 
 ## Regenerating the screenshots
 
