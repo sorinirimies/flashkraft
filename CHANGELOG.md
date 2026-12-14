@@ -4,6 +4,18 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [3.0.3](https://github.com/sorinirimies/flashkraft/compare/v3.0.2...v3.0.3) — 2026-12-14
+
+### 📚 Documentation
+
+- Install from the arch-repo pacman repository (bash, zsh, Nushell) ([`471b950`](https://github.com/sorinirimies/flashkraft/commit/471b950af162393fbdfca67794f3b8695519828e))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-14 ([`207d5a4`](https://github.com/sorinirimies/flashkraft/commit/207d5a4ea62031ca796a24b9a7e8a312473281d1))
+- Update tui-dialogs and tui-file-explorer ([`2a6abd0`](https://github.com/sorinirimies/flashkraft/commit/2a6abd05c288168e024f9ee97bff6cbd8097c00c))
+- Nightly cargo update 2026-12-13 ([`41ceffe`](https://github.com/sorinirimies/flashkraft/commit/41ceffe0f846f5249e94d4550ee3ae5bef476dd9))
+
 ## [3.0.2](https://github.com/sorinirimies/flashkraft/compare/v3.0.1...v3.0.2) — 2026-12-13
 
 ### ♻️ Refactor
