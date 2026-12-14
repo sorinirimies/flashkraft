@@ -1522,7 +1522,7 @@ checksum = "0ce7134b9999ecaf8bcd65542e436736ef32ddca1b3e06094cb6ec5755203b80"
 
 [[package]]
 name = "flashkraft"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "flashkraft-core",
  "futures",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "flashkraft-core"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "bzip2",
  "dirs",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "flashkraft-tui"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1594,7 +1594,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tui-checkbox",
- "tui-dialogs",
+ "tui-dialogs 0.3.1",
  "tui-file-explorer",
  "tui-nuances",
  "tui-piechart",
@@ -5932,6 +5932,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tui-dialogs"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36ee8d60c74e2ac486bc41ce895dd01b50dc48f872973356345e64cad34302f5"
+dependencies = [
+ "ratatui",
+ "unicode-width",
+]
+
+[[package]]
 name = "tui-file-explorer"
 version = "4.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5949,7 +5959,7 @@ dependencies = [
  "tar",
  "toml 1.2.3+spec-1.1.0",
  "trash",
- "tui-dialogs",
+ "tui-dialogs 0.1.2",
  "tui-nuances",
  "tui-slider 0.4.10",
  "windows-sys 0.101.0",
