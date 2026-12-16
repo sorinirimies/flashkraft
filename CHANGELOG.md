@@ -4,7 +4,22 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
-## [3.0.4](https://github.com/sorinirimies/flashkraft/compare/v3.0.2...v3.0.4) — 2026-12-14
+## [3.0.5](https://github.com/sorinirimies/flashkraft/compare/v3.0.4...v3.0.5) — 2026-12-16
+
+### 📦 Dependencies
+
+- Tui-dialogs 0.4 ([`06ff9ab`](https://github.com/sorinirimies/flashkraft/commit/06ff9ab0e2f0eb5ac666c8cb60304533d8c7c3b9))
+- Nightly cargo update 2026-12-16 ([`419974e`](https://github.com/sorinirimies/flashkraft/commit/419974e26622074d77bb50d05846b112bf86c5e0))
+- Nightly cargo update 2026-12-15 ([`ba67545`](https://github.com/sorinirimies/flashkraft/commit/ba67545f01b02ab854013cd1fc9b08072c40a2c9))
+- Nightly cargo update 2026-12-14 ([`1264263`](https://github.com/sorinirimies/flashkraft/commit/1264263e2c62fa2741619986cd0ff95297271940))
+
+## [3.0.4](https://github.com/sorinirimies/flashkraft/compare/v3.0.3...v3.0.4) — 2026-12-14
+
+### 📦 Dependencies
+
+- Tui-dialogs 0.3 ([`c61fa53`](https://github.com/sorinirimies/flashkraft/commit/c61fa531f7f4629de02ba9643b655f8438a0444c))
+
+## [3.0.3](https://github.com/sorinirimies/flashkraft/compare/v3.0.2...v3.0.3) — 2026-12-14
 
 ### 📚 Documentation
 
@@ -12,7 +27,6 @@ All notable changes to this project are documented here. It is generated from
 
 ### 📦 Dependencies
 
-- Tui-dialogs 0.3 ([`c61fa53`](https://github.com/sorinirimies/flashkraft/commit/c61fa531f7f4629de02ba9643b655f8438a0444c))
 - Nightly cargo update 2026-12-14 ([`207d5a4`](https://github.com/sorinirimies/flashkraft/commit/207d5a4ea62031ca796a24b9a7e8a312473281d1))
 - Update tui-dialogs and tui-file-explorer ([`2a6abd0`](https://github.com/sorinirimies/flashkraft/commit/2a6abd05c288168e024f9ee97bff6cbd8097c00c))
 - Nightly cargo update 2026-12-13 ([`41ceffe`](https://github.com/sorinirimies/flashkraft/commit/41ceffe0f846f5249e94d4550ee3ae5bef476dd9))
