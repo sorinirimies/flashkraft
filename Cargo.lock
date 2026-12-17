@@ -1749,7 +1749,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tui-checkbox",
- "tui-dialogs 0.4.0",
+ "tui-dialogs",
  "tui-file-explorer",
  "tui-nuances",
  "tui-piechart",
@@ -2837,9 +2837,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.26"
+version = "0.3.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
+checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
 dependencies = [
  "rustversion",
 ]
@@ -6152,9 +6152,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
+version = "0.25.22+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -6669,16 +6669,6 @@ dependencies = [
 
 [[package]]
 name = "tui-dialogs"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36ee8d60c74e2ac486bc41ce895dd01b50dc48f872973356345e64cad34302f5"
-dependencies = [
- "ratatui",
- "unicode-width",
-]
-
-[[package]]
-name = "tui-dialogs"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "173b269457096a29bb9792bc0ca2e8c9c924d6e4d78ba6de0463e825d1f58571"
@@ -6689,9 +6679,9 @@ dependencies = [
 
 [[package]]
 name = "tui-file-explorer"
-version = "4.0.17"
+version = "4.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de9c0351ddec2e0a7e1c2df61e83f4bcb2f1b8f44e616c3ea6d6b52f5d6cff7b"
+checksum = "30da94ab4f8a9db57e321826ba89fc6917c602dd6048b2b4f5de7f501a74c2b9"
 dependencies = [
  "clap",
  "crossterm",
@@ -6705,7 +6695,7 @@ dependencies = [
  "tar",
  "toml 1.2.3+spec-1.1.0",
  "trash",
- "tui-dialogs 0.3.1",
+ "tui-dialogs",
  "tui-nuances",
  "tui-slider 0.4.10",
  "windows-sys 0.101.0",
