@@ -102,9 +102,7 @@ pub fn list_dir(raw: &str) -> Result<Listing, String> {
         }
         entries.push(entry);
     }
-    entries.sort_by(|a, b| {
-        (a.kind != "dir", a.name.to_lowercase()).cmp(&(b.kind != "dir", b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (entry.kind != "dir", entry.name.to_lowercase()));
 
     Ok(Listing {
         parent: path.parent().map(|p| p.display().to_string()),
@@ -168,6 +166,41 @@ mod tests {
         assert_eq!(l.entries[3].size, 10);
         assert!(l.parent.is_some());
         assert!(!l.truncated);
+    }
+
+    #[test]
+    fn case_insensitive_sort_matches_stable_original_order() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        for name in ["zeta", "Alpha", "ångström"] {
+            std::fs::create_dir(p.join(name)).unwrap();
+        }
+        for name in ["z.iso", "A.iso", "a.iso", "Ö.img"] {
+            std::fs::write(p.join(name), b"x").unwrap();
+        }
+        let mut baseline: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .map(|item| {
+                let m = item.path().metadata().unwrap();
+                Entry {
+                    name: item.file_name().to_string_lossy().into_owned(),
+                    kind: if m.is_dir() { "dir" } else { "image" },
+                    size: if m.is_dir() { 0 } else { m.len() },
+                }
+            })
+            .collect();
+        baseline.sort_by(|a, b| {
+            (a.kind != "dir", a.name.to_lowercase()).cmp(&(b.kind != "dir", b.name.to_lowercase()))
+        });
+        assert_eq!(list_dir(p.to_str().unwrap()).unwrap().entries, baseline);
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            list_dir(empty.path().to_str().unwrap())
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]

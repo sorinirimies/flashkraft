@@ -1414,7 +1414,7 @@ fn collect_entries(dir: &PathBuf, depth: usize, out: &mut Vec<UsbEntry>, max_dep
 
     // Collect and sort entries for a deterministic display order.
     let mut entries: Vec<_> = read_result.flatten().collect();
-    entries.sort_by_key(|e| {
+    entries.sort_by_cached_key(|e| {
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
         // Directories first, then files, each sorted alphabetically.
         (!is_dir, e.file_name().to_string_lossy().to_lowercase())

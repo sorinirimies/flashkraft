@@ -13,6 +13,8 @@ flashkraft-web --demo          # fake drives, simulated writes
 flashkraft-web --read-only     # never flash from the browser
 ```
 
+The image picker sorts directories first, then image files, case-insensitively. Sort keys are cached for each listing.
+
 Live mode needs the Topcoat asset bundle (`topcoat asset bundle --package flashkraft-web --out target/debug/assets`, or `just bundle-web`); without it a static, auto-refreshing page is served.
 
 ## Safety

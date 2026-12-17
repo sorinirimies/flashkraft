@@ -19,6 +19,8 @@ flashkraft-tui format /dev/sdb
 flashkraft-tui check /dev/sdb
 ```
 
+After a flash, mounted USB contents are shown with directories first and names sorted case-insensitively. Sort keys are cached during each scan.
+
 Writing a raw device needs root: the program asks once through `sudo` when it starts, then runs as you and becomes root only to open the device.
 
 See the [FlashKraft repository](https://github.com/sorinirimies/flashkraft) for installation, usage, architecture, and safety documentation.

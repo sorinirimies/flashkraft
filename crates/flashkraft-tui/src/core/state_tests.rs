@@ -1789,3 +1789,43 @@ fn reset_stops_a_running_download() {
     assert!(cancel.load(Ordering::SeqCst));
     assert!(app.download.is_none());
 }
+
+#[test]
+fn usb_listing_preserves_case_insensitive_directory_first_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["zeta", "Alpha", "ångström"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    for name in ["z.iso", "A.iso", "a.iso", "Ö.img", ".hidden"] {
+        std::fs::write(root.join(name), b"x").unwrap();
+    }
+    std::fs::write(root.join("Alpha").join("nested"), b"x").unwrap();
+
+    let mut baseline: Vec<_> = std::fs::read_dir(root).unwrap().flatten().collect();
+    baseline.sort_by_key(|e| {
+        (
+            !e.file_type().unwrap().is_dir(),
+            e.file_name().to_string_lossy().to_lowercase(),
+        )
+    });
+    let expected: Vec<_> = baseline
+        .into_iter()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    let mut entries = Vec::new();
+    collect_entries(&root.to_path_buf(), 0, &mut entries, 0);
+    assert_eq!(
+        entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>(),
+        expected
+    );
+    assert!(entries.iter().all(|e| e.depth == 0));
+    let mut recursive = Vec::new();
+    collect_entries(&root.to_path_buf(), 0, &mut recursive, 1);
+    assert!(recursive.iter().any(|e| e.name == "nested" && e.depth == 1));
+    let empty = tempfile::tempdir().unwrap();
+    let mut entries = Vec::new();
+    collect_entries(&empty.path().to_path_buf(), 0, &mut entries, 3);
+    assert!(entries.is_empty());
+}
