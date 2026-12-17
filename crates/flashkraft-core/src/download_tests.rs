@@ -200,7 +200,10 @@ fn the_local_name_is_the_last_segment_made_safe() {
 fn checksum_candidates_sit_next_to_the_image() {
     let urls = checksum_urls("https://example.org/pub/a.iso?mirror=1");
     assert_eq!(urls[0], "https://example.org/pub/a.iso.sha256");
-    assert!(urls.contains(&"https://example.org/pub/SHA256SUMS".to_string()));
+    assert!(
+        urls.iter()
+            .any(|url| url == "https://example.org/pub/SHA256SUMS")
+    );
     assert!(urls.iter().all(|u| !u.contains('?')));
 }
 
@@ -335,7 +338,8 @@ fn a_dropped_connection_is_resumed_from_where_it_stopped() {
     assert!(
         server
             .requests()
-            .contains(&"GET /os.img from 250000".to_string())
+            .iter()
+            .any(|line| line == "GET /os.img from 250000")
     );
     assert!(messages.iter().any(|m| m.contains("Continuing")));
 }

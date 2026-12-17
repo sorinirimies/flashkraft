@@ -561,7 +561,8 @@ fn test_apply_flash_event_stage_sets_label_and_logs() {
     assert_eq!(app.flash_stage, "Writing image to device\u{2026}");
     assert!(
         app.flash_log
-            .contains(&"Writing image to device\u{2026}".to_string())
+            .iter()
+            .any(|line| line == "Writing image to device\u{2026}")
     );
 }
 
@@ -571,7 +572,8 @@ fn test_apply_flash_event_log_appends_to_log() {
     app.apply_flash_event(FlashEvent::Message("SHA-256 verified \u{2713}".to_string()));
     assert!(
         app.flash_log
-            .contains(&"SHA-256 verified \u{2713}".to_string())
+            .iter()
+            .any(|line| line == "SHA-256 verified \u{2713}")
     );
 }
 
