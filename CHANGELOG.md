@@ -4,6 +4,20 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [3.0.6](https://github.com/sorinirimies/flashkraft/compare/v3.0.5...v3.0.6) — 2026-12-17
+
+### ⚡ Performance
+
+- Cache case-insensitive directory sort keys ([`ae7455b`](https://github.com/sorinirimies/flashkraft/commit/ae7455b1e26e31c2dc92b52aae1bff8ddda59d98))
+
+### 🧪 Tests
+
+- Avoid unnecessary string allocations ([`4c47150`](https://github.com/sorinirimies/flashkraft/commit/4c47150f2de3b22aa64c6e59aaca052887f833c6))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-17 ([`768e66f`](https://github.com/sorinirimies/flashkraft/commit/768e66f62f346b209a96806bc081d2e219f24d94))
+
 ## [3.0.5](https://github.com/sorinirimies/flashkraft/compare/v3.0.4...v3.0.5) — 2026-12-16
 
 ### 📦 Dependencies
